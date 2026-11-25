@@ -1,17 +1,34 @@
 #include "maze.h"
 #include "config.h"
+#include <string.h>
 
 // STM32 HAL Flash definitions
 extern "C" {
     #include "stm32f4xx_hal.h"
 }
 
+static_assert(MAZE_WIDTH >= 2 && MAZE_WIDTH <= 16, "MAZE_WIDTH harus antara 2 sampai 16");
+static_assert(MAZE_HEIGHT >= 2 && MAZE_HEIGHT <= 16, "MAZE_HEIGHT harus antara 2 sampai 16");
+static_assert(MAZE_GOAL_MIN_X <= MAZE_GOAL_MAX_X && MAZE_GOAL_MAX_X < MAZE_WIDTH, "MAZE_GOAL_X di luar batas labirin");
+static_assert(MAZE_GOAL_MIN_Y <= MAZE_GOAL_MAX_Y && MAZE_GOAL_MAX_Y < MAZE_HEIGHT, "MAZE_GOAL_Y di luar batas labirin");
+
 // Direction offsets: North, East, South, West
 static const int8_t DX[4] = {0, 1, 0, -1};
 static const int8_t DY[4] = {1, 0, -1, 0};
 
+static constexpr uint16_t FLOOD_STEP_COST = 10;
+static constexpr uint16_t FLOOD_UNVISITED_RETURN_PENALTY = 200;
+
+static inline uint16_t calcTurnCost(Direction from, Direction to) {
+    uint8_t diff = ((uint8_t)to + 4 - (uint8_t)from) & 3;
+    if (diff == 0) return 0;
+    if (diff == 2) return (uint16_t)(TURN_PENALTY_COST * 2);
+    return (uint16_t)TURN_PENALTY_COST;
+}
+
 uint8_t Maze::walls[MAZE_WIDTH][MAZE_HEIGHT];
 uint16_t Maze::dist[MAZE_WIDTH][MAZE_HEIGHT];
+uint16_t Maze::stateCost[MAZE_WIDTH][MAZE_HEIGHT][4];
 bool Maze::visited[MAZE_WIDTH][MAZE_HEIGHT];
 uint8_t Maze::posX = 0;
 uint8_t Maze::posY = 0;
@@ -37,9 +54,11 @@ void Maze::resetPosition() {
 }
 
 void Maze::setPosition(uint8_t x, uint8_t y, Direction heading) {
+    if (x >= MAZE_WIDTH) x = MAZE_WIDTH - 1;
+    if (y >= MAZE_HEIGHT) y = MAZE_HEIGHT - 1;
     posX = x;
     posY = y;
-    currentHeading = heading;
+    currentHeading = (Direction)((uint8_t)heading & 3);
 }
 
 void Maze::setTarget(MazeTarget target) {
@@ -70,10 +89,11 @@ void Maze::resetWalls() {
             if (x == 0)               walls[x][y] |= (1 << DIR_WEST);
         }
     }
-    // Start cell (0, 0) East wall
+    // Start cell (0, 0) East wall (standar labirin IEEE Micromouse: buka hanya ke Utara)
     setWall(0, 0, DIR_EAST);
     visited[0][0] = true;
     mazeMapped = false;
+    updateDistances();
 }
 
 void Maze::setWall(uint8_t x, uint8_t y, Direction dir) {
@@ -81,10 +101,10 @@ void Maze::setWall(uint8_t x, uint8_t y, Direction dir) {
     walls[x][y] |= (1 << dir);
 
     // Complementary wall in neighbor
-    int8_t nx = x + DX[dir];
-    int8_t ny = y + DY[dir];
+    int8_t nx = (int8_t)x + DX[dir];
+    int8_t ny = (int8_t)y + DY[dir];
     if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-        Direction opp = (Direction)((dir + 2) % 4);
+        Direction opp = (Direction)(((uint8_t)dir + 2) & 3);
         walls[nx][ny] |= (1 << opp);
     }
 }
@@ -118,66 +138,118 @@ bool Maze::isMapped() {
 void Maze::updateWalls(bool frontWall, bool leftWall, bool rightWall) {
     visited[posX][posY] = true;
     Direction frontDir = currentHeading;
-    Direction leftDir  = (Direction)((currentHeading + 3) % 4);
-    Direction rightDir = (Direction)((currentHeading + 1) % 4);
+    Direction leftDir  = (Direction)(((uint8_t)currentHeading + 3) & 3);
+    Direction rightDir = (Direction)(((uint8_t)currentHeading + 1) & 3);
 
     if (frontWall) setWall(posX, posY, frontDir);
     if (leftWall)  setWall(posX, posY, leftDir);
     if (rightWall) setWall(posX, posY, rightDir);
 
-    updateDistances();
-
     if (isAtGoal()) {
         mazeMapped = true;
-        saveToFlash();
     }
+
+    updateDistances();
 }
 
+// ==============================================================================
+// STATE-SPACE TURN-AWARE FLOODFILL SOLVER
+// Menghitung biaya optimal stateCost[x][y][heading] secara matematis (bebas loop)
+// dengan penalti belokan (TURN_PENALTY_COST) dan prioritas sel visited saat pulang.
+// ==============================================================================
 void Maze::updateDistances() {
-    struct Point { uint8_t x, y; };
-    Point queue[256];
-    uint16_t head = 0, tail = 0;
+    struct StateNode {
+        uint8_t x;
+        uint8_t y;
+        uint8_t h;
+    };
+
+    static constexpr uint16_t QUEUE_CAP = (MAZE_WIDTH * MAZE_HEIGHT * 4) + 1;
+    StateNode queue[QUEUE_CAP];
+    bool inQueue[MAZE_WIDTH][MAZE_HEIGHT][4];
+    uint16_t head = 0;
+    uint16_t tail = 0;
 
     for (uint8_t x = 0; x < MAZE_WIDTH; x++) {
         for (uint8_t y = 0; y < MAZE_HEIGHT; y++) {
             dist[x][y] = 0xFFFF;
+            for (uint8_t h = 0; h < 4; h++) {
+                stateCost[x][y][h] = 0xFFFF;
+                inQueue[x][y][h] = false;
+            }
         }
     }
 
+    auto enqueueState = [&](uint8_t x, uint8_t y, uint8_t h) {
+        if (!inQueue[x][y][h]) {
+            inQueue[x][y][h] = true;
+            queue[tail] = {x, y, h};
+            tail++;
+            if (tail >= QUEUE_CAP) tail = 0;
+        }
+    };
+
     if (currentTarget == TARGET_START) {
-        // Target adalah sel Start (0, 0)
-        dist[0][0] = 0;
-        queue[tail++] = {0, 0};
+        for (uint8_t h = 0; h < 4; h++) {
+            stateCost[0][0][h] = 0;
+            enqueueState(0, 0, h);
+        }
     } else {
-        // Target adalah sel Goal di labirin sesuai konfigurasi di config.h
         for (uint8_t gx = MAZE_GOAL_MIN_X; gx <= MAZE_GOAL_MAX_X; gx++) {
             for (uint8_t gy = MAZE_GOAL_MIN_Y; gy <= MAZE_GOAL_MAX_Y; gy++) {
                 if (gx < MAZE_WIDTH && gy < MAZE_HEIGHT) {
-                    dist[gx][gy] = 0;
-                    queue[tail++] = {gx, gy};
+                    for (uint8_t h = 0; h < 4; h++) {
+                        stateCost[gx][gy][h] = 0;
+                        enqueueState(gx, gy, h);
+                    }
                 }
             }
         }
     }
 
-    while (head < tail) {
-        Point cur = queue[head++];
-        uint16_t curDist = dist[cur.x][cur.y];
+    // Backward SPFA relaxation pada ruang state (x, y, heading)
+    while (head != tail) {
+        StateNode cur = queue[head];
+        head++;
+        if (head >= QUEUE_CAP) head = 0;
+        inQueue[cur.x][cur.y][cur.h] = false;
 
-        for (uint8_t d = 0; d < 4; d++) {
-            if (!hasWall(cur.x, cur.y, (Direction)d)) {
-                int8_t nx = cur.x + DX[d];
-                int8_t ny = cur.y + DY[d];
-                if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-                    uint16_t stepCost = 1;
-                    if (dist[nx][ny] > curDist + stepCost) {
-                        dist[nx][ny] = curDist + stepCost;
-                        if (tail < 256) {
-                            queue[tail++] = {(uint8_t)nx, (uint8_t)ny};
-                        }
-                    }
+        uint16_t curCost = stateCost[cur.x][cur.y][cur.h];
+
+        // Sel pendahulu (px, py) yang melangkah ke arah cur.h untuk masuk ke (cur.x, cur.y)
+        int8_t px = (int8_t)cur.x - DX[cur.h];
+        int8_t py = (int8_t)cur.y - DY[cur.h];
+        if (px < 0 || px >= MAZE_WIDTH || py < 0 || py >= MAZE_HEIGHT) {
+            continue;
+        }
+        if (hasWall((uint8_t)px, (uint8_t)py, (Direction)cur.h)) {
+            continue;
+        }
+
+        uint16_t stepCost = FLOOD_STEP_COST;
+        if (currentTarget == TARGET_START && !visited[cur.x][cur.y]) {
+            stepCost += FLOOD_UNVISITED_RETURN_PENALTY;
+        }
+
+        for (uint8_t ph = 0; ph < 4; ph++) {
+            uint32_t candidate = (uint32_t)curCost + stepCost + calcTurnCost((Direction)ph, (Direction)cur.h);
+            if (candidate < stateCost[px][py][ph] && candidate < 0xFFFF) {
+                stateCost[px][py][ph] = (uint16_t)candidate;
+                enqueueState((uint8_t)px, (uint8_t)py, ph);
+            }
+        }
+    }
+
+    // Ringkas jarak minimum per sel (skala sel) untuk visualisasi printMaze()
+    for (uint8_t x = 0; x < MAZE_WIDTH; x++) {
+        for (uint8_t y = 0; y < MAZE_HEIGHT; y++) {
+            uint16_t minC = 0xFFFF;
+            for (uint8_t h = 0; h < 4; h++) {
+                if (stateCost[x][y][h] < minC) {
+                    minC = stateCost[x][y][h];
                 }
             }
+            dist[x][y] = (minC == 0xFFFF) ? 0xFFFF : (uint16_t)(minC / FLOOD_STEP_COST);
         }
     }
 }
@@ -204,29 +276,26 @@ Action Maze::getNextAction() {
     Direction bestDir = currentHeading;
     uint32_t bestCost = 0xFFFFFFFF;
 
-    Direction testDirs[4] = {
+    const Direction testDirs[4] = {
         currentHeading,
-        (Direction)((currentHeading + 1) % 4),
-        (Direction)((currentHeading + 3) % 4),
-        (Direction)((currentHeading + 2) % 4)
+        (Direction)(((uint8_t)currentHeading + 1) & 3),
+        (Direction)(((uint8_t)currentHeading + 3) & 3),
+        (Direction)(((uint8_t)currentHeading + 2) & 3)
     };
 
     for (int i = 0; i < 4; i++) {
         Direction d = testDirs[i];
         if (!hasWall(posX, posY, d)) {
-            int8_t nx = posX + DX[d];
-            int8_t ny = posY + DY[d];
+            int8_t nx = (int8_t)posX + DX[d];
+            int8_t ny = (int8_t)posY + DY[d];
             if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-                if (dist[nx][ny] < 0xFFFF) {
-                    uint32_t turnPenalty = 0;
-                    if (d != currentHeading) {
-                        int8_t diff = (int8_t)d - (int8_t)currentHeading;
-                        if (diff < 0) diff += 4;
-                        if (diff == 1 || diff == 3) turnPenalty = TURN_PENALTY_COST;
-                        else turnPenalty = TURN_PENALTY_COST * 2;
+                uint16_t nextStateCost = stateCost[nx][ny][d];
+                if (nextStateCost < 0xFFFF) {
+                    uint16_t stepCost = FLOOD_STEP_COST;
+                    if (currentTarget == TARGET_START && !visited[nx][ny]) {
+                        stepCost += FLOOD_UNVISITED_RETURN_PENALTY;
                     }
-                    uint32_t unvisitedPenalty = (currentTarget == TARGET_START && !visited[nx][ny]) ? 1000 : 0;
-                    uint32_t totalCost = ((uint32_t)dist[nx][ny] * 10) + turnPenalty + unvisitedPenalty;
+                    uint32_t totalCost = (uint32_t)nextStateCost + stepCost + calcTurnCost(currentHeading, d);
                     if (totalCost < bestCost) {
                         bestCost = totalCost;
                         bestDir = d;
@@ -237,24 +306,26 @@ Action Maze::getNextAction() {
     }
 
     if (bestCost == 0xFFFFFFFF) {
-        // Fallback jika tidak ada tetangga dengan jarak valid (misal jalan buntu):
-        // Cari arah mana saja yang TIDAK ada dindingnya
+        // Fallback jika target terisolasi: cari arah terbuka pertama yang valid
+        bool foundOpen = false;
         for (int i = 0; i < 4; i++) {
             Direction d = testDirs[i];
             if (!hasWall(posX, posY, d)) {
-                int8_t nx = posX + DX[d];
-                int8_t ny = posY + DY[d];
+                int8_t nx = (int8_t)posX + DX[d];
+                int8_t ny = (int8_t)posY + DY[d];
                 if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
                     bestDir = d;
+                    foundOpen = true;
                     break;
                 }
             }
         }
+        if (!foundOpen) {
+            return ACTION_STOP_GOAL;
+        }
     }
 
-    int8_t rel = (int8_t)bestDir - (int8_t)currentHeading;
-    if (rel < 0) rel += 4;
-
+    uint8_t rel = ((uint8_t)bestDir + 4 - (uint8_t)currentHeading) & 3;
     if (rel == 0) return ACTION_FORWARD;
     if (rel == 1) return ACTION_TURN_RIGHT;
     if (rel == 3) return ACTION_TURN_LEFT;
@@ -264,8 +335,8 @@ Action Maze::getNextAction() {
 void Maze::applyAction(Action action) {
     switch (action) {
         case ACTION_FORWARD: {
-            int8_t nx = posX + DX[currentHeading];
-            int8_t ny = posY + DY[currentHeading];
+            int8_t nx = (int8_t)posX + DX[currentHeading];
+            int8_t ny = (int8_t)posY + DY[currentHeading];
             if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
                 posX = (uint8_t)nx;
                 posY = (uint8_t)ny;
@@ -274,13 +345,13 @@ void Maze::applyAction(Action action) {
             break;
         }
         case ACTION_TURN_LEFT:
-            currentHeading = (Direction)((currentHeading + 3) % 4);
+            currentHeading = (Direction)(((uint8_t)currentHeading + 3) & 3);
             break;
         case ACTION_TURN_RIGHT:
-            currentHeading = (Direction)((currentHeading + 1) % 4);
+            currentHeading = (Direction)(((uint8_t)currentHeading + 1) & 3);
             break;
         case ACTION_TURN_AROUND:
-            currentHeading = (Direction)((currentHeading + 2) % 4);
+            currentHeading = (Direction)(((uint8_t)currentHeading + 2) & 3);
             break;
         case ACTION_STOP_GOAL:
             break;
@@ -288,126 +359,52 @@ void Maze::applyAction(Action action) {
 }
 
 // ==============================================================================
-// FAST PATH GENERATOR & DIAGONAL SMOOTHING (JALUR TERCEPAT & GERAKAN DIAGONAL)
-// Mengonversi pola zig-zag ortogonal menjadi lintasan diagonal lurus 45 derajat
-// dengan kurva masuk/keluar halus (fluid slalom), mengurangi jarak tempuh ~30%.
+// FAST PATH GENERATOR (JALUR TERCEPAT ORTOGONAL BERPRIORITAS KORIDOR LURUS)
+// Menggunakan stateCost dari State-Space Floodfill sehingga bebas loop dan
+// mengompresi koridor lurus panjang menjadi satu perintah CMD_SPRINT(N).
 // ==============================================================================
-static uint8_t smoothDiagonalPath(const PathStep* inPath, uint8_t inCount, PathStep* outPath, uint8_t maxSteps) {
-    uint8_t outCount = 0;
-    uint8_t i = 0;
-
-    while (i < inCount && outCount < maxSteps) {
-        // Cek pola zig-zag: CURVE_RIGHT diikuti CURVE_LEFT
-        if (i + 1 < inCount &&
-            inPath[i].cmd == CMD_CURVE_RIGHT &&
-            inPath[i + 1].cmd == CMD_CURVE_LEFT) {
-
-            // Hitung jumlah pengulangan pasangan (RIGHT, LEFT) berturut-turut
-            uint8_t k = 0;
-            while ((i + 2 * k + 1) < inCount &&
-                   inPath[i + 2 * k].cmd == CMD_CURVE_RIGHT &&
-                   inPath[i + 2 * k + 1].cmd == CMD_CURVE_LEFT) {
-                k++;
-            }
-
-            // Ganti rangkaian belokan zig-zag dengan lintasan diagonal
-            if (outCount + 3 <= maxSteps) {
-                outPath[outCount].cmd = CMD_DIAG_ENTER_RIGHT;
-                outPath[outCount].cellCount = 1;
-                outCount++;
-
-                outPath[outCount].cmd = CMD_DIAG_SPRINT;
-                outPath[outCount].cellCount = k;
-                outCount++;
-
-                outPath[outCount].cmd = CMD_DIAG_EXIT_LEFT;
-                outPath[outCount].cellCount = 1;
-                outCount++;
-
-                i += 2 * k;
-                continue;
-            }
-        }
-
-        // Cek pola zig-zag: CURVE_LEFT diikuti CURVE_RIGHT
-        if (i + 1 < inCount &&
-            inPath[i].cmd == CMD_CURVE_LEFT &&
-            inPath[i + 1].cmd == CMD_CURVE_RIGHT) {
-
-            uint8_t k = 0;
-            while ((i + 2 * k + 1) < inCount &&
-                   inPath[i + 2 * k].cmd == CMD_CURVE_LEFT &&
-                   inPath[i + 2 * k + 1].cmd == CMD_CURVE_RIGHT) {
-                k++;
-            }
-
-            if (outCount + 3 <= maxSteps) {
-                outPath[outCount].cmd = CMD_DIAG_ENTER_LEFT;
-                outPath[outCount].cellCount = 1;
-                outCount++;
-
-                outPath[outCount].cmd = CMD_DIAG_SPRINT;
-                outPath[outCount].cellCount = k;
-                outCount++;
-
-                outPath[outCount].cmd = CMD_DIAG_EXIT_RIGHT;
-                outPath[outCount].cellCount = 1;
-                outCount++;
-
-                i += 2 * k;
-                continue;
-            }
-        }
-
-        // Salin langkah ortogonal standar
-        outPath[outCount++] = inPath[i++];
-    }
-
-    return outCount;
-}
-
 uint8_t Maze::generateFastestPath(PathStep* pathOut, uint8_t maxSteps) {
+    if (pathOut == nullptr || maxSteps < 2) return 0;
+
     currentTarget = TARGET_GOAL;
     updateDistances();
 
-    PathStep rawPath[64];
+    static constexpr uint8_t MAX_RAW_STEPS = 128;
+    PathStep rawPath[MAX_RAW_STEPS];
     uint8_t simX = 0;
     uint8_t simY = 0;
     Direction simHeading = DIR_NORTH;
     uint8_t rawStepCount = 0;
     uint8_t consecutiveFwd = 0;
 
+    const uint8_t stepLimit = (maxSteps < MAX_RAW_STEPS) ? maxSteps : MAX_RAW_STEPS;
     uint16_t safetyCounter = 0;
-    while (!isGoalCell(simX, simY) && rawStepCount < 61) {
-        // Safety: batas langkah maksimal agar tidak loop tak terhingga
-        if (++safetyCounter > (MAZE_WIDTH * MAZE_HEIGHT * 2)) break;
+    const uint16_t maxIters = (uint16_t)(MAZE_WIDTH * MAZE_HEIGHT * 2);
 
-        // Cari tetangga terbaik berdasarkan peta jarak Floodfill + Bobot Penalti Belokan
+    while (!isGoalCell(simX, simY)) {
+        if (++safetyCounter > maxIters) {
+            return 0; // Safety abort jika tidak konvergen
+        }
+
         Direction bestDir = simHeading;
         uint32_t bestCost = 0xFFFFFFFF;
 
-        Direction testDirs[4] = {
+        const Direction testDirs[4] = {
             simHeading,
-            (Direction)((simHeading + 1) % 4),
-            (Direction)((simHeading + 3) % 4),
-            (Direction)((simHeading + 2) % 4)
+            (Direction)(((uint8_t)simHeading + 1) & 3),
+            (Direction)(((uint8_t)simHeading + 3) & 3),
+            (Direction)(((uint8_t)simHeading + 2) & 3)
         };
 
         for (int i = 0; i < 4; i++) {
             Direction d = testDirs[i];
             if (!hasWall(simX, simY, d)) {
-                int8_t nx = simX + DX[d];
-                int8_t ny = simY + DY[d];
+                int8_t nx = (int8_t)simX + DX[d];
+                int8_t ny = (int8_t)simY + DY[d];
                 if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-                    if (dist[nx][ny] < 0xFFFF) {
-                        uint32_t turnPenalty = 0;
-                        if (d != simHeading) {
-                            int8_t diff = (int8_t)d - (int8_t)simHeading;
-                            if (diff < 0) diff += 4;
-                            if (diff == 1 || diff == 3) turnPenalty = TURN_PENALTY_COST;
-                            else turnPenalty = TURN_PENALTY_COST * 2;
-                        }
-                        uint32_t totalCost = ((uint32_t)dist[nx][ny] * 10) + turnPenalty;
+                    uint16_t nextStateCost = stateCost[nx][ny][d];
+                    if (nextStateCost < 0xFFFF) {
+                        uint32_t totalCost = (uint32_t)nextStateCost + FLOOD_STEP_COST + calcTurnCost(simHeading, d);
                         if (totalCost < bestCost) {
                             bestCost = totalCost;
                             bestDir = d;
@@ -417,73 +414,93 @@ uint8_t Maze::generateFastestPath(PathStep* pathOut, uint8_t maxSteps) {
             }
         }
 
-        // Jika tidak ada jalur valid (semua tetangga unreachable), hentikan path generation
-        if (bestCost == 0xFFFFFFFF) break;
+        // Goal tidak dapat dicapai dari posisi saat ini
+        if (bestCost == 0xFFFFFFFF) {
+            return 0;
+        }
 
-        int8_t rel = (int8_t)bestDir - (int8_t)simHeading;
-        if (rel < 0) rel += 4;
-
+        uint8_t rel = ((uint8_t)bestDir + 4 - (uint8_t)simHeading) & 3;
         if (rel == 0) {
             consecutiveFwd++;
-            int8_t nextX = simX + DX[simHeading];
-            int8_t nextY = simY + DY[simHeading];
-            if (nextX < 0 || nextX >= MAZE_WIDTH || nextY < 0 || nextY >= MAZE_HEIGHT) break;
-            simX = (uint8_t)nextX;
-            simY = (uint8_t)nextY;
         } else {
+            // Pastikan ruang buffer cukup untuk flush sprint + belokan + sprint akhir + finish
             if (consecutiveFwd > 0) {
+                if (rawStepCount + 3 >= stepLimit) return 0;
                 rawPath[rawStepCount].cmd = CMD_SPRINT;
                 rawPath[rawStepCount].cellCount = consecutiveFwd;
                 rawStepCount++;
                 consecutiveFwd = 0;
+            } else if (rawStepCount + 2 >= stepLimit) {
+                return 0;
             }
 
             if (rel == 1) {
                 rawPath[rawStepCount].cmd = CMD_CURVE_RIGHT;
-                rawPath[rawStepCount].cellCount = 1;
-                rawStepCount++;
-                simHeading = (Direction)((simHeading + 1) % 4);
             } else if (rel == 3) {
                 rawPath[rawStepCount].cmd = CMD_CURVE_LEFT;
-                rawPath[rawStepCount].cellCount = 1;
-                rawStepCount++;
-                simHeading = (Direction)((simHeading + 3) % 4);
             } else {
                 rawPath[rawStepCount].cmd = CMD_PIVOT_180;
-                rawPath[rawStepCount].cellCount = 1;
-                rawStepCount++;
-                simHeading = (Direction)((simHeading + 2) % 4);
             }
+            rawPath[rawStepCount].cellCount = 1;
+            rawStepCount++;
+            simHeading = bestDir;
+            consecutiveFwd = 1; // Langsung melangkah 1 sel setelah berbelok
         }
+
+        int8_t nextX = (int8_t)simX + DX[simHeading];
+        int8_t nextY = (int8_t)simY + DY[simHeading];
+        if (nextX < 0 || nextX >= MAZE_WIDTH || nextY < 0 || nextY >= MAZE_HEIGHT) {
+            return 0;
+        }
+        simX = (uint8_t)nextX;
+        simY = (uint8_t)nextY;
     }
 
-    if (consecutiveFwd > 0 && rawStepCount < 63) {
+    if (consecutiveFwd > 0) {
+        if (rawStepCount + 2 > stepLimit) return 0;
         rawPath[rawStepCount].cmd = CMD_SPRINT;
         rawPath[rawStepCount].cellCount = consecutiveFwd;
         rawStepCount++;
     }
 
-    if (rawStepCount < 64) {
-        rawPath[rawStepCount].cmd = CMD_FINISH;
-        rawPath[rawStepCount].cellCount = 0;
-        rawStepCount++;
-    }
+    if (rawStepCount + 1 > stepLimit) return 0;
+    rawPath[rawStepCount].cmd = CMD_FINISH;
+    rawPath[rawStepCount].cellCount = 0;
+    rawStepCount++;
 
-    // Salin jalur ortogonal murni langsung ke pathOut (hindari diagonal smoothing agar tidak membentur pasak tiang)
-    uint8_t copyCount = (rawStepCount < maxSteps) ? rawStepCount : maxSteps;
-    for (uint8_t i = 0; i < copyCount; i++) {
+    for (uint8_t i = 0; i < rawStepCount; i++) {
         pathOut[i] = rawPath[i];
     }
-    return copyCount;
+    return rawStepCount;
 }
 
 // ==============================================================================
-// FLASH PERSISTENCE (MEMORI FLASH SECTOR 7 UNTUK SIMPAN MAZE MAP)
+// FLASH PERSISTENCE (MEMORI FLASH SECTOR 7 F411 / SECTOR 5 F401 + CHECKSUM)
 // ==============================================================================
+uint32_t Maze::computeChecksum() {
+    // FNV-1a 32-bit checksum atas magic + seluruh matriks dinding
+    uint32_t hash = 2166136261UL;
+    const uint32_t magic = FLASH_MAZE_MAGIC;
+    for (uint8_t b = 0; b < 4; b++) {
+        hash ^= (magic >> (b * 8)) & 0xFF;
+        hash *= 16777619UL;
+    }
+    const uint8_t* rawBytes = &walls[0][0];
+    for (size_t i = 0; i < sizeof(walls); i++) {
+        hash ^= rawBytes[i];
+        hash *= 16777619UL;
+    }
+    return hash;
+}
+
 bool Maze::saveToFlash() {
     HAL_FLASH_Unlock();
 
-    FLASH_EraseInitTypeDef EraseInitStruct;
+    // Bersihkan seluruh flag error Flash sebelum operasi Erase/Program (wajib pada STM32F4)
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR |
+                           FLASH_FLAG_PGAERR | FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+
+    FLASH_EraseInitTypeDef EraseInitStruct = {};
     EraseInitStruct.TypeErase = FLASH_TYPEERASE_SECTORS;
     EraseInitStruct.Sector = FLASH_MAZE_SECTOR;
     EraseInitStruct.NbSectors = 1;
@@ -495,7 +512,7 @@ bool Maze::saveToFlash() {
         return false;
     }
 
-    // Write Magic Number
+    // 1. Tulis Magic Number
     uint32_t addr = FLASH_MAZE_ADDR;
     if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, FLASH_MAZE_MAGIC) != HAL_OK) {
         HAL_FLASH_Lock();
@@ -503,62 +520,97 @@ bool Maze::saveToFlash() {
     }
     addr += 4;
 
-    // Write maze walls as words
-    uint32_t* pData = (uint32_t*)walls;
-    size_t wordsToWrite = (sizeof(walls) + 3) / 4;
-    for (size_t i = 0; i < wordsToWrite; i++) {
-        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, pData[i]) != HAL_OK) {
+    // 2. Tulis matriks dinding per 32-bit word secara aman (tanpa unaligned/OOB read)
+    const uint8_t* rawBytes = &walls[0][0];
+    const size_t totalBytes = sizeof(walls);
+    for (size_t offset = 0; offset < totalBytes; offset += 4) {
+        uint32_t word = 0xFFFFFFFFUL;
+        size_t chunk = (totalBytes - offset >= 4) ? 4 : (totalBytes - offset);
+        memcpy(&word, rawBytes + offset, chunk);
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, word) != HAL_OK) {
             HAL_FLASH_Lock();
             return false;
         }
         addr += 4;
     }
 
+    // 3. Tulis Checksum 32-bit untuk verifikasi integritas data saat booting
+    uint32_t checksum = computeChecksum();
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, checksum) != HAL_OK) {
+        HAL_FLASH_Lock();
+        return false;
+    }
+
     HAL_FLASH_Lock();
+    mazeMapped = true;
     return true;
 }
 
 bool Maze::loadFromFlash() {
-    uint32_t* flashPtr = (uint32_t*)FLASH_MAZE_ADDR;
+    const uint32_t* flashPtr = reinterpret_cast<const uint32_t*>(FLASH_MAZE_ADDR);
     if (*flashPtr != FLASH_MAZE_MAGIC) {
-        return false; // No valid map saved in Flash
+        return false; // Tidak ada peta valid di Flash
     }
 
-    flashPtr++; // Skip magic
-    memcpy(walls, flashPtr, sizeof(walls));
+    const uint8_t* dataPtr = reinterpret_cast<const uint8_t*>(flashPtr + 1);
+    const size_t totalBytes = sizeof(walls);
+    const size_t paddedWords = (totalBytes + 3) / 4;
+    const uint32_t storedChecksum = *(flashPtr + 1 + paddedWords);
+
+    // Salin ke buffer sementara dan verifikasi checksum sebelum menimpa peta aktif
+    uint8_t tempWalls[MAZE_WIDTH][MAZE_HEIGHT];
+    memcpy(tempWalls, dataPtr, totalBytes);
+
+    uint32_t hash = 2166136261UL;
+    const uint32_t magic = FLASH_MAZE_MAGIC;
+    for (uint8_t b = 0; b < 4; b++) {
+        hash ^= (magic >> (b * 8)) & 0xFF;
+        hash *= 16777619UL;
+    }
+    const uint8_t* tempBytes = &tempWalls[0][0];
+    for (size_t i = 0; i < totalBytes; i++) {
+        hash ^= tempBytes[i];
+        hash *= 16777619UL;
+    }
+
+    if (hash != storedChecksum) {
+        return false; // Data Flash rusak / format lama tidak kompatibel
+    }
+
+    memcpy(walls, tempWalls, totalBytes);
     memset(visited, 1, sizeof(visited));
     mazeMapped = true;
     return true;
 }
 
 void Maze::printMaze() {
-    Serial.print(F("\n--- MICROMOUSE "));
-    Serial.print(MAZE_WIDTH);
-    Serial.print(F("x"));
-    Serial.print(MAZE_HEIGHT);
-    Serial.println(F(" FLOODFILL MAP ---"));
+    DBG_PRINT(F("\n--- MICROMOUSE "));
+    DBG_PRINT(MAZE_WIDTH);
+    DBG_PRINT(F("x"));
+    DBG_PRINT(MAZE_HEIGHT);
+    DBG_PRINTLN(F(" FLOODFILL MAP ---"));
     for (int8_t y = MAZE_HEIGHT - 1; y >= 0; y--) {
         // North walls
         for (uint8_t x = 0; x < MAZE_WIDTH; x++) {
-            Serial.print(hasWall(x, y, DIR_NORTH) ? "+---" : "+   ");
+            DBG_PRINT(hasWall(x, y, DIR_NORTH) ? "+---" : "+   ");
         }
-        Serial.println("+");
+        DBG_PRINTLN("+");
 
         // West/East walls and distances
         for (uint8_t x = 0; x < MAZE_WIDTH; x++) {
-            Serial.print(hasWall(x, y, DIR_WEST) ? "|" : " ");
+            DBG_PRINT(hasWall(x, y, DIR_WEST) ? "|" : " ");
             if (x == posX && y == posY) {
-                Serial.print(" * ");
+                DBG_PRINT(" * ");
             } else if (dist[x][y] == 0xFFFF) {
-                Serial.print("---");
+                DBG_PRINT("---");
             } else {
-                if (dist[x][y] < 10) Serial.print("  ");
-                else if (dist[x][y] < 100) Serial.print(" ");
-                Serial.print(dist[x][y]);
+                if (dist[x][y] < 10) DBG_PRINT("  ");
+                else if (dist[x][y] < 100) DBG_PRINT(" ");
+                DBG_PRINT(dist[x][y]);
             }
         }
-        Serial.println("|");
+        DBG_PRINTLN("|");
     }
-    for (uint8_t x = 0; x < MAZE_WIDTH; x++) Serial.print("+---");
-    Serial.println("+");
+    for (uint8_t x = 0; x < MAZE_WIDTH; x++) DBG_PRINT("+---");
+    DBG_PRINTLN("+");
 }

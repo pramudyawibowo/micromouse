@@ -16,7 +16,7 @@ void UI::init() {
     __HAL_RCC_LSE_CONFIG(RCC_LSE_OFF);
     __HAL_RCC_GPIOC_CLK_ENABLE();
 
-    GPIO_InitTypeDef gpio_sw = {0};
+    GPIO_InitTypeDef gpio_sw = {};
     gpio_sw.Pin = GPIO_PIN_14 | GPIO_PIN_15;
     gpio_sw.Mode = GPIO_MODE_INPUT;
     gpio_sw.Pull = GPIO_PULLUP;
@@ -25,7 +25,7 @@ void UI::init() {
 
     // Pastikan peripheral clock GPIOB aktif dan setel PB12 (SW2) & PB13 (SW1) sebagai input pullup hardware
     __HAL_RCC_GPIOB_CLK_ENABLE();
-    GPIO_InitTypeDef gpio_pb_sw = {0};
+    GPIO_InitTypeDef gpio_pb_sw = {};
     gpio_pb_sw.Pin = GPIO_PIN_12 | GPIO_PIN_13;
     gpio_pb_sw.Mode = GPIO_MODE_INPUT;
     gpio_pb_sw.Pull = GPIO_PULLUP;
@@ -57,7 +57,7 @@ void UI::init() {
     __HAL_RCC_GPIOA_CLK_ENABLE();
 
     // Konfigurasi level hardware STM32 HAL: Paksa PA11 murni Push-Pull Output (melepas AF10 USB)
-    GPIO_InitTypeDef gpio_pa11 = {0};
+    GPIO_InitTypeDef gpio_pa11 = {};
     gpio_pa11.Pin = GPIO_PIN_11;
     gpio_pa11.Mode = GPIO_MODE_OUTPUT_PP;
     gpio_pa11.Pull = GPIO_NOPULL;
@@ -99,16 +99,20 @@ void UI::update() {
 }
 
 bool UI::isButtonPressed(ButtonID btn) {
+    if ((uint8_t)btn >= 4) return false;
     return btnState[btn];
 }
 
 bool UI::wasButtonClicked(ButtonID btn) {
+    if ((uint8_t)btn >= 4) return false;
     return btnClicked[btn];
 }
 
+static bool emgTracking = false;
 static uint32_t emgPressStart = 0;
 
 void UI::resetEmergencyStop() {
+    emgTracking = false;
     emgPressStart = 0;
 }
 
@@ -119,13 +123,16 @@ bool UI::checkEmergencyStop() {
 
     if (sw3_pressed) {
         uint32_t now = millis();
-        if (emgPressStart == 0) {
+        if (!emgTracking) {
+            emgTracking = true;
             emgPressStart = now;
         } else if ((now - emgPressStart) >= 30) {
+            emgTracking = false;
             emgPressStart = 0;
             return true;
         }
     } else {
+        emgTracking = false;
         emgPressStart = 0;
     }
     return false;
@@ -135,6 +142,8 @@ void UI::setLed1(bool on) {
 #if ENABLE_LEDS
 #if !ENABLE_SERIAL_DEBUG
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_11, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+#else
+    (void)on;
 #endif
 #else
     (void)on;

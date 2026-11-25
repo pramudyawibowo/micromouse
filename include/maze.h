@@ -32,11 +32,11 @@ enum Action : uint8_t {
 
 enum PathCommand : uint8_t {
     CMD_SPRINT = 0,          // Straight sprint for N cells (smooth acceleration/cruise)
-    CMD_CURVE_LEFT = 1,      // Smooth slalom curve 90° left (gerakan mengular 90° tanpa stop)
-    CMD_CURVE_RIGHT = 2,     // Smooth slalom curve 90° right (gerakan mengular 90° tanpa stop)
+    CMD_CURVE_LEFT = 1,      // Turn 90° left
+    CMD_CURVE_RIGHT = 2,     // Turn 90° right
     CMD_PIVOT_180 = 3,       // Pivot 180° (dead end)
-    CMD_DIAG_ENTER_LEFT = 4, // 45° smooth curve left into diagonal line (mengular masuk diagonal)
-    CMD_DIAG_ENTER_RIGHT = 5,// 45° smooth curve right into diagonal line (mengular masuk diagonal)
+    CMD_DIAG_ENTER_LEFT = 4, // 45° smooth curve left into diagonal line
+    CMD_DIAG_ENTER_RIGHT = 5,// 45° smooth curve right into diagonal line
     CMD_DIAG_SPRINT = 6,     // Diagonal sprint for N diagonal steps (N * 254.56mm)
     CMD_DIAG_EXIT_LEFT = 7,  // 45° smooth curve left out of diagonal back to orthogonal
     CMD_DIAG_EXIT_RIGHT = 8, // 45° smooth curve right out of diagonal back to orthogonal
@@ -74,15 +74,15 @@ public:
     // Wall sensing and updating
     static void updateWalls(bool frontWall, bool leftWall, bool rightWall);
     
-    // Floodfill solver
+    // State-Space Turn-Aware Floodfill solver
     static void updateDistances();
     static Action getNextAction();
     static void applyAction(Action action);
 
-    // Fast Run path extraction (Jalur Tercepat dengan Gerakan Mengular)
-    static uint8_t generateFastestPath(PathStep* pathOut, uint8_t maxSteps = 64);
+    // Fast Run path extraction (Jalur Tercepat ortogonal berprioritas koridor lurus)
+    static uint8_t generateFastestPath(PathStep* pathOut, uint8_t maxSteps = 128);
 
-    // Flash / EEPROM Persistence
+    // Flash Persistence (with Magic + Checksum)
     static bool saveToFlash();
     static bool loadFromFlash();
 
@@ -94,7 +94,8 @@ public:
 
 private:
     static uint8_t walls[MAZE_WIDTH][MAZE_HEIGHT];
-    static uint16_t dist[MAZE_WIDTH][MAZE_HEIGHT];
+    static uint16_t dist[MAZE_WIDTH][MAZE_HEIGHT];        // Jarak minimum (skala sel) untuk tampilan peta
+    static uint16_t stateCost[MAZE_WIDTH][MAZE_HEIGHT][4];// Biaya optimal per state (x, y, heading)
     static bool visited[MAZE_WIDTH][MAZE_HEIGHT];
     static uint8_t posX;
     static uint8_t posY;
@@ -103,4 +104,5 @@ private:
     static bool mazeMapped;
 
     static bool hasWall(uint8_t x, uint8_t y, Direction dir);
+    static uint32_t computeChecksum();
 };

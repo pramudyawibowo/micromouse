@@ -24,7 +24,6 @@ enum OperatingMode : uint8_t {
     MODE_CALIBRATE = 5
 };
 
-static OperatingMode currentMode = MODE_IDLE;
 static uint8_t selectedMenuMode = 1;
 static uint8_t fastRunSpeedTier = SPEED_TIER_AGGRESSIVE; // Default: Tier 2 (Agresif Cepat)
 static uint32_t lapStartTime = 0;
@@ -34,57 +33,128 @@ static uint32_t lastDisplayUpdate = 0;
 
 // Forward declarations
 void printMenu();
-void runDiagnosticsStep();
-void runWallFollowerStep();
+void runDiagnostics();
+void runWallFollower();
 void runScanMazeStep();
 void runFastRun();
 void returnToStartCalmly();
 void runCalibration();
 void startSelectedMode();
 
-void printMenu() {
-    Serial.println(F("\n=============================================="));
-    Serial.println(F("         MICROMOUSE v0.1 (STM32F411)          "));
-    Serial.println(F("=============================================="));
-    Serial.print(F("Battery Voltage: "));
-    Serial.print(Battery::getVoltage(), 2);
-    Serial.print(F("V ("));
-    Serial.print(Battery::getPercentage());
-    Serial.println(F("%)"));
-    Serial.print(F("Learned Maze Saved in Memory: "));
-    Serial.println(Maze::isMapped() ? F("YES [READY FOR FAST RUN]") : F("NO [SCAN REQUIRED]"));
-    Serial.println(F("Controls:"));
-    Serial.println(F("  [SW1] - Cycle Operating Mode (1-5)"));
-    Serial.println(F("  [SW2] - Speed Tier (Mode 4) / Sensor Calibration"));
-    Serial.println(F("  [SW3] - EMERGENCY BRAKE / Rem Darurat"));
-    Serial.println(F("  [SW4] - START / STOP Selected Mode"));
-    Serial.println(F("Serial Terminal Commands:"));
-    Serial.println(F("  '1' atau 'diag' : Buka Diagnostic sensor & battery"));
-    Serial.println(F("  '2' atau 'wall' : Mode Wall Follower"));
-    Serial.println(F("  '3' atau 'scan' : Mode Scan Maze"));
-    Serial.println(F("  '4' atau 'fast' : Mode Fast Run"));
-    Serial.println(F("  '5' atau 'cal'  : Mode Kalibrasi"));
-    Serial.println(F("  'motor' / 'test': Tes putar kedua motor maju 1.5 detik"));
-    Serial.println(F("  's' atau 'stop' : Hentikan robot"));
-    Serial.println(F("  'map'           : Tampilkan peta labirin ASCII"));
-    Serial.println(F("  'sim'           : Tes simulasi solver Floodfill"));
-    Serial.println(F("  'buzzer on/off' : Toggle suara buzzer"));
-    Serial.println(F("  'help' / 'menu' : Tampilkan menu ini"));
-    Serial.println(F("\nAvailable Modes:"));
-    Serial.println(F("  1: Hardware & Sensor Diagnostics (Live Stream)"));
-    Serial.println(F("  2: Basic Wall Follower"));
-    Serial.println(F("  3: Scan Maze (Floodfill Mapping -> Save to Flash)"));
-    Serial.println(F("  4: FAST RUN (Jalur Tercepat & Gerakan Mengular)"));
-    Serial.println(F("  5: In-Situ Sensor & Gyro Calibration"));
-    Serial.println(F("----------------------------------------------"));
-    Serial.print(F("Selected: Mode "));
-    Serial.print(selectedMenuMode);
-    if (selectedMenuMode == MODE_FAST_RUN) {
-        Serial.print(F(" [TIER "));
-        Serial.print(fastRunSpeedTier);
-        Serial.print(F("]"));
+static void abortRunWithAlert() {
+    running = false;
+    Navigator::emergencyStop();
+    Buzzer::playAlert();
+    if (Display::isConnected()) {
+        Display::showMenu(selectedMenuMode, false, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
     }
-    Serial.println();
+}
+
+static bool canCruiseThroughNextCell(Direction heading) {
+    int8_t nx = (int8_t)Maze::getX() + DIR_DX[heading];
+    int8_t ny = (int8_t)Maze::getY() + DIR_DY[heading];
+    if (nx < 0 || nx >= MAZE_WIDTH || ny < 0 || ny >= MAZE_HEIGHT) {
+        return false;
+    }
+    bool isTarget = (Maze::getTarget() == TARGET_START) ? (nx == 0 && ny == 0) : Maze::isGoalCell((uint8_t)nx, (uint8_t)ny);
+    uint16_t frontThresh = Sensors::getFrontThreshold();
+    uint16_t safeMargin = (frontThresh > 50) ? (frontThresh - 50) : frontThresh;
+    return (!isTarget &&
+            !Maze::hasWallAt((uint8_t)nx, (uint8_t)ny, heading) &&
+            Sensors::getFiltered().frontCenter < safeMargin);
+}
+
+// Sensor-Based Reality & Corridor Guard:
+// Sensor IR fisik selalu menjadi otoritas tertinggi agar robot tidak pernah menabrak dinding nyata.
+static Action applySensorRealityGuard(Action next, bool front, bool left, bool right) {
+    // 1. Kunci lorong lurus saat menjelajah menuju GOAL (kecuali jika Floodfill memilih putar balik)
+    if (Maze::getTarget() == TARGET_GOAL && left && right && !front) {
+        if (next != ACTION_FORWARD && next != ACTION_TURN_AROUND) {
+            DBG_PRINTLN(F("[CORRIDOR GUARD] Di dalam lorong lurus (kiri/kanan dinding, depan buka) -> Lanjut MAJU!"));
+            next = ACTION_FORWARD;
+        }
+    }
+
+    // 2. Anti-tabrak dinding fisik kiri
+    if (next == ACTION_TURN_LEFT && left) {
+        DBG_PRINTLN(F("[SENSOR GUARD] Dinding fisik kiri terdeteksi! Batalkan belok kiri."));
+        Maze::setWall(Maze::getX(), Maze::getY(), (Direction)(((uint8_t)Maze::getHeading() + 3) & 3));
+        Maze::updateDistances();
+        next = Maze::getNextAction();
+        if (next == ACTION_TURN_LEFT) {
+            next = (!front) ? ACTION_FORWARD : ((!right) ? ACTION_TURN_RIGHT : ACTION_TURN_AROUND);
+        }
+    }
+
+    // 3. Anti-tabrak dinding fisik kanan
+    if (next == ACTION_TURN_RIGHT && right) {
+        DBG_PRINTLN(F("[SENSOR GUARD] Dinding fisik kanan terdeteksi! Batalkan belok kanan."));
+        Maze::setWall(Maze::getX(), Maze::getY(), (Direction)(((uint8_t)Maze::getHeading() + 1) & 3));
+        Maze::updateDistances();
+        next = Maze::getNextAction();
+        if (next == ACTION_TURN_RIGHT) {
+            next = (!front) ? ACTION_FORWARD : ((!left) ? ACTION_TURN_LEFT : ACTION_TURN_AROUND);
+        }
+    }
+
+    // 4. Anti-tabrak dinding fisik depan
+    if (next == ACTION_FORWARD && front) {
+        DBG_PRINTLN(F("[SENSOR GUARD] Dinding fisik depan terdeteksi! Cari arah belokan terbuka."));
+        Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
+        Maze::updateDistances();
+        next = Maze::getNextAction();
+        if (next == ACTION_FORWARD) {
+            next = (!left) ? ACTION_TURN_LEFT : ((!right) ? ACTION_TURN_RIGHT : ACTION_TURN_AROUND);
+        }
+    }
+
+    return next;
+}
+
+void printMenu() {
+    DBG_PRINTLN(F("\n=============================================="));
+    DBG_PRINTLN(F("         MICROMOUSE v0.1 (STM32F411)          "));
+    DBG_PRINTLN(F("=============================================="));
+    DBG_PRINT(F("Battery Voltage: "));
+    DBG_PRINT(Battery::getVoltage(), 2);
+    DBG_PRINT(F("V ("));
+    DBG_PRINT(Battery::getPercentage());
+    DBG_PRINTLN(F("%)"));
+    DBG_PRINT(F("Learned Maze Saved in Memory: "));
+    DBG_PRINTLN(Maze::isMapped() ? F("YES [READY FOR FAST RUN]") : F("NO [SCAN REQUIRED]"));
+    DBG_PRINTLN(F("Controls:"));
+    DBG_PRINTLN(F("  [SW1] - Cycle Operating Mode (1-5)"));
+    DBG_PRINTLN(F("  [SW2] - Speed Tier (Mode 4) / Sensor Calibration"));
+    DBG_PRINTLN(F("  [SW3] - EMERGENCY BRAKE / Rem Darurat"));
+    DBG_PRINTLN(F("  [SW4] - START / STOP Selected Mode"));
+    DBG_PRINTLN(F("Serial Terminal Commands:"));
+    DBG_PRINTLN(F("  '1' atau 'diag' : Buka Diagnostic sensor & battery"));
+    DBG_PRINTLN(F("  '2' atau 'wall' : Mode Wall Follower"));
+    DBG_PRINTLN(F("  '3' atau 'scan' : Mode Scan Maze"));
+    DBG_PRINTLN(F("  '4' atau 'fast' : Mode Fast Run"));
+    DBG_PRINTLN(F("  '5' atau 'cal'  : Mode Kalibrasi"));
+    DBG_PRINTLN(F("  'motor' / 'test': Tes putar kedua motor maju 1.5 detik"));
+    DBG_PRINTLN(F("  's' atau 'stop' : Hentikan robot"));
+    DBG_PRINTLN(F("  'map'           : Tampilkan peta labirin ASCII"));
+    DBG_PRINTLN(F("  'sim'           : Tes simulasi solver Floodfill"));
+    DBG_PRINTLN(F("  'tier' / 'tier1..3': Ganti Fast Run Speed Tier"));
+    DBG_PRINTLN(F("  'buzzer on/off' : Toggle suara buzzer"));
+    DBG_PRINTLN(F("  'help' / 'menu' : Tampilkan menu ini"));
+    DBG_PRINTLN(F("\nAvailable Modes:"));
+    DBG_PRINTLN(F("  1: Hardware & Sensor Diagnostics (Live Stream)"));
+    DBG_PRINTLN(F("  2: Basic Wall Follower"));
+    DBG_PRINTLN(F("  3: Scan Maze (Floodfill Mapping -> Save to Flash)"));
+    DBG_PRINTLN(F("  4: FAST RUN (Jalur Tercepat & Sprint Multi-Sel)"));
+    DBG_PRINTLN(F("  5: In-Situ Sensor & Gyro Calibration"));
+    DBG_PRINTLN(F("----------------------------------------------"));
+    DBG_PRINT(F("Selected: Mode "));
+    DBG_PRINT(selectedMenuMode);
+    if (selectedMenuMode == MODE_FAST_RUN) {
+        DBG_PRINT(F(" [TIER "));
+        DBG_PRINT(fastRunSpeedTier);
+        DBG_PRINT(F("]"));
+    }
+    DBG_PRINTLN();
 
     if (Display::isConnected()) {
         Display::showMenu(selectedMenuMode, running, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
@@ -161,37 +231,37 @@ void runDiagnostics() {
         lastDiagPrint = millis();
         IRSensorData ir = Sensors::getFiltered();
 
-        Serial.print(F("BAT: "));
-        Serial.print(Battery::getVoltage(), 2);
-        Serial.print(F("V | IR [L:"));
-        Serial.print(ir.left);
-        Serial.print(F(" FL:"));
-        Serial.print(ir.frontLeft);
-        Serial.print(F(" FC:"));
-        Serial.print(ir.frontCenter);
-        Serial.print(F(" FR:"));
-        Serial.print(ir.frontRight);
-        Serial.print(F(" R:"));
-        Serial.print(ir.right);
-        Serial.print(F("] | WALLS: ["));
-        Serial.print(Sensors::hasWallLeft() ? "L " : ". ");
-        Serial.print(Sensors::hasWallFront() ? "F " : ". ");
-        Serial.print(Sensors::hasWallRight() ? "R" : ".");
-        Serial.print(F("] | ENC: "));
+        DBG_PRINT(F("BAT: "));
+        DBG_PRINT(Battery::getVoltage(), 2);
+        DBG_PRINT(F("V | IR [L:"));
+        DBG_PRINT(ir.left);
+        DBG_PRINT(F(" FL:"));
+        DBG_PRINT(ir.frontLeft);
+        DBG_PRINT(F(" FC:"));
+        DBG_PRINT(ir.frontCenter);
+        DBG_PRINT(F(" FR:"));
+        DBG_PRINT(ir.frontRight);
+        DBG_PRINT(F(" R:"));
+        DBG_PRINT(ir.right);
+        DBG_PRINT(F("] | WALLS: ["));
+        DBG_PRINT(Sensors::hasWallLeft() ? "L " : ". ");
+        DBG_PRINT(Sensors::hasWallFront() ? "F " : ". ");
+        DBG_PRINT(Sensors::hasWallRight() ? "R" : ".");
+        DBG_PRINT(F("] | ENC: "));
         if (Encoders::isAvailable()) {
-            Serial.print(F("[L:"));
-            Serial.print(Encoders::getLeftTicks());
-            Serial.print(F(" R:"));
-            Serial.print(Encoders::getRightTicks());
-            Serial.print(F(" ("));
-            Serial.print(Encoders::getAverageDistanceMm(), 1);
-            Serial.print(F("mm)]"));
+            DBG_PRINT(F("[L:"));
+            DBG_PRINT(Encoders::getLeftTicks());
+            DBG_PRINT(F(" R:"));
+            DBG_PRINT(Encoders::getRightTicks());
+            DBG_PRINT(F(" ("));
+            DBG_PRINT(Encoders::getAverageDistanceMm(), 1);
+            DBG_PRINT(F("mm)]"));
         } else {
-            Serial.print(F("[N20 NO-ENCODER]"));
+            DBG_PRINT(F("[N20 NO-ENCODER]"));
         }
-        Serial.print(F(" | YAW: "));
-        Serial.print(IMU::getYaw(), 1);
-        Serial.println(F(" deg"));
+        DBG_PRINT(F(" | YAW: "));
+        DBG_PRINT(IMU::getYaw(), 1);
+        DBG_PRINTLN(F(" deg"));
 
 #if ENABLE_LEDS
         UI::setLed1(Sensors::hasWallLeft());
@@ -219,61 +289,77 @@ void runWallFollower() {
     IRSensorData ir = Sensors::getFiltered();
 
     if (UI::checkEmergencyStop()) {
-        Navigator::emergencyStop();
-        running = false;
+        abortRunWithAlert();
         return;
     }
 
-    // Hanya berhenti & belok jika dinding depan sudah benar-benar terdeteksi fisik nyata
-    if (Sensors::hasWallFront() && ir.frontCenter >= DEFAULT_WALL_FRONT_THRESHOLD) {
+    uint16_t frontThresh = Sensors::getFrontThreshold();
+    // Hanya berhenti & belok jika dinding depan benar-benar terdeteksi fisik nyata
+    if (Sensors::hasWallFront() && ir.frontCenter >= frontThresh) {
         Navigator::emergencyStop();
         Buzzer::beep(1500, 40);
         delay(40);
 
-        // Pastikan ruang bebas moncong: otomatis mundur jika terlalu dekat dinding depan
         Navigator::ensureFrontWallClearance();
 
-        Sensors::update();
+        Sensors::flushFilter();
+        bool ok = true;
         if (!Sensors::hasWallLeft()) {
-            Navigator::turn90(true, SCAN_SPEED_TURN);
+            ok = Navigator::turn90(true, SCAN_SPEED_TURN);
         } else if (!Sensors::hasWallRight()) {
-            Navigator::turn90(false, SCAN_SPEED_TURN);
+            ok = Navigator::turn90(false, SCAN_SPEED_TURN);
         } else {
-            Navigator::turn180(SCAN_SPEED_TURN);
+            ok = Navigator::turn180(SCAN_SPEED_TURN);
+        }
+        if (!ok) {
+            abortRunWithAlert();
+            return;
         }
         delay(50);
     } else {
-        bool stopAtEnd = (Sensors::getFiltered().frontCenter > (DEFAULT_WALL_FRONT_THRESHOLD - 50));
-        Navigator::moveForwardCell(SCAN_SPEED_FORWARD, stopAtEnd);
+        uint16_t safeMargin = (frontThresh > 50) ? (frontThresh - 50) : frontThresh;
+        bool stopAtEnd = (ir.frontCenter > safeMargin);
+        if (!Navigator::moveForwardCell(SCAN_SPEED_FORWARD, stopAtEnd)) {
+            abortRunWithAlert();
+            return;
+        }
         if (stopAtEnd) delay(40);
     }
 }
 
 // ==============================================================================
 // MODE 3: SCAN MAZE (EKSPLORASI FLOODFILL HINGGA FINISH & SIMPAN DI MEMORY FLASH)
-// Mode ini fokus pada PRESISI TINGGI & PEMETAAN DINDING TANPA GERAKAN MENGULAR.
-// Kecepatan tenang/sedang (SCAN_SPEED_FORWARD) agar pembacaan dinding akurat 100%.
 // ==============================================================================
 void runScanMazeStep() {
     Sensors::update();
     IMU::update();
 
+    if (UI::checkEmergencyStop()) {
+        abortRunWithAlert();
+        return;
+    }
+
     // 1. FASE 1: Jika robot sedang menuju GOAL dan berhasil sampai di Finish
     if (Maze::getTarget() == TARGET_GOAL && Maze::isAtGoal()) {
         Navigator::emergencyStop();
+
+        // Petakan dinding sel Finish terlebih dahulu sebelum disimpan ke Flash
+        Sensors::flushFilter();
+        Maze::updateWalls(Sensors::hasWallFront(), Sensors::hasWallLeft(), Sensors::hasWallRight());
+
         UI::blinkAll(3, 50);
         Buzzer::beep(2000, 80);
         delay(80);
         Buzzer::beep(2500, 150);
 
         uint32_t lapDuration = millis() - lapStartTime;
-        Serial.println(F("\n=============================================="));
-        Serial.println(F(">>> FINISH (GOAL) TERCAPAI! PETA DISIMPAN <<<"));
-        Serial.print(F("WAKTU SCAN MENUJU GOAL: "));
-        Serial.print((float)lapDuration / 1000.0f, 3);
-        Serial.println(F(" detik"));
-        Serial.println(F("Langsung memulai perjalanan kembali ke START (0,0)..."));
-        Serial.println(F("=============================================="));
+        DBG_PRINTLN(F("\n=============================================="));
+        DBG_PRINTLN(F(">>> FINISH (GOAL) TERCAPAI! PETA DISIMPAN <<<"));
+        DBG_PRINT(F("WAKTU SCAN MENUJU GOAL: "));
+        DBG_PRINT((float)lapDuration / 1000.0f, 3);
+        DBG_PRINTLN(F(" detik"));
+        DBG_PRINTLN(F("Langsung memulai perjalanan kembali ke START (0,0)..."));
+        DBG_PRINTLN(F("=============================================="));
 
         Maze::saveToFlash();
         Maze::printMaze();
@@ -296,30 +382,33 @@ void runScanMazeStep() {
 
         // Putar robot menghadap UTARA (DIR_NORTH) agar siap di kotak start
         Direction h = Maze::getHeading();
+        bool orientOk = true;
         if (h == DIR_SOUTH) {
-            Navigator::turn180(RETURN_SPEED_TURN);
-            Maze::setPosition(0, 0, DIR_NORTH);
+            orientOk = Navigator::turn180(RETURN_SPEED_TURN);
         } else if (h == DIR_WEST) {
-            Navigator::turn90(false, RETURN_SPEED_TURN); // Belok kanan menghadap Utara
-            Maze::setPosition(0, 0, DIR_NORTH);
+            orientOk = Navigator::turn90(false, RETURN_SPEED_TURN); // Belok kanan menghadap Utara
         } else if (h == DIR_EAST) {
-            Navigator::turn90(true, RETURN_SPEED_TURN);  // Belok kiri menghadap Utara
-            Maze::setPosition(0, 0, DIR_NORTH);
+            orientOk = Navigator::turn90(true, RETURN_SPEED_TURN);  // Belok kiri menghadap Utara
         }
+        if (!orientOk) {
+            abortRunWithAlert();
+            return;
+        }
+        Maze::setPosition(0, 0, DIR_NORTH);
 
         uint32_t lapDuration = millis() - lapStartTime;
         UI::blinkAll(6, 60);
         Buzzer::playVictory();
 
-        Serial.println(F("\n========================================================"));
-        Serial.println(F(">>> BERHASIL KEMBALI DI START (0,0) DENGAN AMAN! <<<"));
-        Serial.print(F("TOTAL WAKTU PULANG KE START: "));
-        Serial.print((float)lapDuration / 1000.0f, 3);
-        Serial.println(F(" detik"));
-        Serial.println(F("Orientasi telah disetel menghadap UTARA."));
-        Serial.println(F("Peta labirin lengkap telah disimpan ke Flash Memory."));
-        Serial.println(F("Sekarang robot SIAP MENJALANKAN MODE 4 (FAST RUN)!"));
-        Serial.println(F("========================================================"));
+        DBG_PRINTLN(F("\n========================================================"));
+        DBG_PRINTLN(F(">>> BERHASIL KEMBALI DI START (0,0) DENGAN AMAN! <<<"));
+        DBG_PRINT(F("TOTAL WAKTU PULANG KE START: "));
+        DBG_PRINT((float)lapDuration / 1000.0f, 3);
+        DBG_PRINTLN(F(" detik"));
+        DBG_PRINTLN(F("Orientasi telah disetel menghadap UTARA."));
+        DBG_PRINTLN(F("Peta labirin lengkap telah disimpan ke Flash Memory."));
+        DBG_PRINTLN(F("Sekarang robot SIAP MENJALANKAN MODE 4 (FAST RUN)!"));
+        DBG_PRINTLN(F("========================================================"));
 
         Maze::saveToFlash();
         Maze::printMaze();
@@ -333,10 +422,13 @@ void runScanMazeStep() {
         Maze::setTarget(TARGET_GOAL);
         selectedMenuMode = MODE_FAST_RUN; // Otomatis siap MODE 4 (Fast Run) untuk start berikutnya!
         running = false;
+        if (Display::isConnected()) {
+            Display::showMenu(selectedMenuMode, false, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
+        }
         return;
     }
 
-    // 3. Baca sensor IR dan simpan dinding yang terdeteksi (memperkaya peta di sepanjang perjalanan)
+    // 3. Baca sensor IR dan simpan dinding yang terdeteksi
     Sensors::update();
     IMU::update();
     bool front = Sensors::hasWallFront();
@@ -344,64 +436,10 @@ void runScanMazeStep() {
     bool right = Sensors::hasWallRight();
     Maze::updateWalls(front, left, right);
 
-    // 4. Tentukan langkah optimal dari Floodfill
+    // 4. Tentukan langkah optimal dari State-Space Floodfill + Sensor Guard
     Action next = Maze::getNextAction();
+    next = applySensorRealityGuard(next, front, left, right);
 
-    // ==============================================================================
-    // SENSOR-BASED REALITY & CORRIDOR GUARD:
-    // Sensor IR fisik selalu menjadi otoritas tertinggi atas kondisi lorong nyata.
-    // Mencegah robot berbelok prematur di tengah lorong atau menabrak dinding nyata:
-    // ==============================================================================
-
-    // 1. KUNCI LORONG LURUS (CORRIDOR LOCK):
-    // Hanya aktif saat menjelajah menuju GOAL dan jika aksi bukan putar balik.
-    // Saat kembali ke START atau saat Floodfill memilih putar balik, jangan kunci maju!
-    if (Maze::getTarget() == TARGET_GOAL && left && right && !front) {
-        if (next != ACTION_FORWARD && next != ACTION_TURN_AROUND) {
-            Serial.println(F("[CORRIDOR GUARD] Di dalam lorong lurus (kiri/kanan dinding, depan buka) -> Lanjut MAJU!"));
-            next = ACTION_FORWARD;
-        }
-    }
-
-    // 2. ANTI-TABRAK DINDING FISIK KIRI:
-    // Jika rencana aksi belok kiri padahal sensor membaca ada dinding fisik nyata di kiri:
-    // Batalkan belok kiri, pasang dinding di peta, dan evaluasi ulang!
-    if (next == ACTION_TURN_LEFT && left) {
-        Serial.println(F("[SENSOR GUARD] Dinding fisik kiri terdeteksi! Batalkan belok kiri."));
-        Maze::setWall(Maze::getX(), Maze::getY(), (Direction)((Maze::getHeading() + 3) % 4));
-        Maze::updateDistances();
-        next = Maze::getNextAction();
-        if (next == ACTION_TURN_LEFT) {
-            next = (!front) ? ACTION_FORWARD : ((!right) ? ACTION_TURN_RIGHT : ACTION_TURN_AROUND);
-        }
-    }
-
-    // 3. ANTI-TABRAK DINDING FISIK KANAN:
-    // Jika rencana aksi belok kanan padahal sensor membaca ada dinding fisik nyata di kanan:
-    // Batalkan belok kanan, pasang dinding di peta, dan evaluasi ulang!
-    if (next == ACTION_TURN_RIGHT && right) {
-        Serial.println(F("[SENSOR GUARD] Dinding fisik kanan terdeteksi! Batalkan belok kanan."));
-        Maze::setWall(Maze::getX(), Maze::getY(), (Direction)((Maze::getHeading() + 1) % 4));
-        Maze::updateDistances();
-        next = Maze::getNextAction();
-        if (next == ACTION_TURN_RIGHT) {
-            next = (!front) ? ACTION_FORWARD : ((!left) ? ACTION_TURN_LEFT : ACTION_TURN_AROUND);
-        }
-    }
-
-    // 4. ANTI-TABRAK DINDING FISIK DEPAN:
-    // Jika rencana aksi maju padahal sensor membaca ada dinding fisik nyata di depan:
-    if (next == ACTION_FORWARD && front) {
-        Serial.println(F("[SENSOR GUARD] Dinding fisik depan terdeteksi! Cari arah belokan terbuka."));
-        Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
-        Maze::updateDistances();
-        next = Maze::getNextAction();
-        if (next == ACTION_FORWARD) {
-            next = (!left) ? ACTION_TURN_LEFT : ((!right) ? ACTION_TURN_RIGHT : ACTION_TURN_AROUND);
-        }
-    }
-
-    // Kecepatan tenang: Saat pulang ke start gunakan RETURN_SPEED (80 PWM), bukan kecepatan penuh!
     float fwdSpeed  = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_FORWARD : SCAN_SPEED_FORWARD;
     float turnSpeed = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_TURN : SCAN_SPEED_TURN;
 
@@ -412,33 +450,20 @@ void runScanMazeStep() {
         Display::showMazeStatus(Maze::getX(), Maze::getY(), Maze::getHeading(), next, false);
     }
 
-    Serial.print(F("Pos ("));
-    Serial.print(Maze::getX());
-    Serial.print(F(","));
-    Serial.print(Maze::getY());
-    Serial.print(F(") Dir: "));
-    Serial.print(Maze::getHeading());
-    Serial.print(Maze::getTarget() == TARGET_START ? F(" [RETURN->START] Action: ") : F(" [SCAN->GOAL] Action: "));
+    DBG_PRINT(F("Pos ("));
+    DBG_PRINT(Maze::getX());
+    DBG_PRINT(F(","));
+    DBG_PRINT(Maze::getY());
+    DBG_PRINT(F(") Dir: "));
+    DBG_PRINT(Maze::getHeading());
+    DBG_PRINT(Maze::getTarget() == TARGET_START ? F(" [RETURN->START] Action: ") : F(" [SCAN->GOAL] Action: "));
 
     switch (next) {
         case ACTION_FORWARD: {
-            Serial.println(F("FORWARD"));
-            bool stopAtEnd = true;
-            // Jika berada di dalam lorong lurus (ada dinding kiri dan kanan, lorong depan buka)
-            if (left && right && !front) {
-                int8_t nx = Maze::getX() + DIR_DX[Maze::getHeading()];
-                int8_t ny = Maze::getY() + DIR_DY[Maze::getHeading()];
-                if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-                    bool isTarget = (Maze::getTarget() == TARGET_START) ? (nx == 0 && ny == 0) : Maze::isGoalCell(nx, ny);
-                    if (!isTarget && 
-                        !Maze::hasWallAt(nx, ny, Maze::getHeading()) && 
-                        Sensors::getFiltered().frontCenter < (DEFAULT_WALL_FRONT_THRESHOLD - 50)) {
-                        stopAtEnd = false; // Mulus meluncur tanpa henti di batas grid
-                    }
-                }
-            }
+            DBG_PRINTLN(F("FORWARD"));
+            bool stopAtEnd = !(left && right && !front && canCruiseThroughNextCell(Maze::getHeading()));
             if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) {
-                running = false;
+                abortRunWithAlert();
                 return;
             }
             Maze::applyAction(ACTION_FORWARD);
@@ -446,24 +471,22 @@ void runScanMazeStep() {
         }
 
         case ACTION_TURN_LEFT: {
-            Serial.println(F("TURN LEFT 90 -> FORWARD"));
+            DBG_PRINTLN(F("TURN LEFT 90 -> FORWARD"));
             if (!Navigator::turn90(true, turnSpeed)) {
-                running = false;
+                abortRunWithAlert();
                 return;
             }
             Maze::applyAction(ACTION_TURN_LEFT);
-            bool stopAtEnd = true;
             Direction newH = Maze::getHeading();
-            int8_t nx = Maze::getX() + DIR_DX[newH];
-            int8_t ny = Maze::getY() + DIR_DY[newH];
-            if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-                bool isTarget = (Maze::getTarget() == TARGET_START) ? (nx == 0 && ny == 0) : Maze::isGoalCell(nx, ny);
-                if (!isTarget && !Maze::hasWallAt(nx, ny, newH) && Sensors::getFiltered().frontCenter < (DEFAULT_WALL_FRONT_THRESHOLD - 50)) {
-                    stopAtEnd = false;
-                }
+            if (Sensors::hasWallFront()) {
+                // Dinding tak terduga di depan setelah berbelok: catat ke peta, jangan maju!
+                Maze::setWall(Maze::getX(), Maze::getY(), newH);
+                Maze::updateDistances();
+                break;
             }
+            bool stopAtEnd = !canCruiseThroughNextCell(newH);
             if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) {
-                running = false;
+                abortRunWithAlert();
                 return;
             }
             Maze::applyAction(ACTION_FORWARD);
@@ -471,24 +494,21 @@ void runScanMazeStep() {
         }
 
         case ACTION_TURN_RIGHT: {
-            Serial.println(F("TURN RIGHT 90 -> FORWARD"));
+            DBG_PRINTLN(F("TURN RIGHT 90 -> FORWARD"));
             if (!Navigator::turn90(false, turnSpeed)) {
-                running = false;
+                abortRunWithAlert();
                 return;
             }
             Maze::applyAction(ACTION_TURN_RIGHT);
-            bool stopAtEnd = true;
             Direction newH = Maze::getHeading();
-            int8_t nx = Maze::getX() + DIR_DX[newH];
-            int8_t ny = Maze::getY() + DIR_DY[newH];
-            if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-                bool isTarget = (Maze::getTarget() == TARGET_START) ? (nx == 0 && ny == 0) : Maze::isGoalCell(nx, ny);
-                if (!isTarget && !Maze::hasWallAt(nx, ny, newH) && Sensors::getFiltered().frontCenter < (DEFAULT_WALL_FRONT_THRESHOLD - 50)) {
-                    stopAtEnd = false;
-                }
+            if (Sensors::hasWallFront()) {
+                Maze::setWall(Maze::getX(), Maze::getY(), newH);
+                Maze::updateDistances();
+                break;
             }
+            bool stopAtEnd = !canCruiseThroughNextCell(newH);
             if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) {
-                running = false;
+                abortRunWithAlert();
                 return;
             }
             Maze::applyAction(ACTION_FORWARD);
@@ -496,24 +516,21 @@ void runScanMazeStep() {
         }
 
         case ACTION_TURN_AROUND: {
-            Serial.println(F("TURN 180 -> FORWARD"));
+            DBG_PRINTLN(F("TURN 180 -> FORWARD"));
             if (!Navigator::turn180(turnSpeed)) {
-                running = false;
+                abortRunWithAlert();
                 return;
             }
             Maze::applyAction(ACTION_TURN_AROUND);
-            bool stopAtEnd = true;
             Direction newH = Maze::getHeading();
-            int8_t nx = Maze::getX() + DIR_DX[newH];
-            int8_t ny = Maze::getY() + DIR_DY[newH];
-            if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-                bool isTarget = (Maze::getTarget() == TARGET_START) ? (nx == 0 && ny == 0) : Maze::isGoalCell(nx, ny);
-                if (!isTarget && !Maze::hasWallAt(nx, ny, newH) && Sensors::getFiltered().frontCenter < (DEFAULT_WALL_FRONT_THRESHOLD - 50)) {
-                    stopAtEnd = false;
-                }
+            if (Sensors::hasWallFront()) {
+                Maze::setWall(Maze::getX(), Maze::getY(), newH);
+                Maze::updateDistances();
+                break;
             }
+            bool stopAtEnd = !canCruiseThroughNextCell(newH);
             if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) {
-                running = false;
+                abortRunWithAlert();
                 return;
             }
             Maze::applyAction(ACTION_FORWARD);
@@ -527,33 +544,29 @@ void runScanMazeStep() {
     }
 
     if (UI::checkEmergencyStop()) {
-        Navigator::emergencyStop();
-        running = false;
+        abortRunWithAlert();
         return;
     }
 }
 
 // ==============================================================================
-// MODE 4: FAST RUN (JALUR TERCEPAT DENGAN GERAKAN MENGULAR / SLALOM CURVE)
-// Mode ini fokus pada KECEPATAN MAKSIMAL. Membaca peta yang sudah tersimpan di
-// Flash Memory, lalu menjalankan sprint multi-sel dan belokan mengular tanpa henti.
+// MODE 4: FAST RUN (JALUR TERCEPAT: SPRINT MULTI-SEL & PIVOT 90° PRESISI)
 // ==============================================================================
 void runFastRun() {
-    Serial.println(F("\n=============================================="));
-    Serial.println(F(">>> STARTING FAST RUN (JALUR TERCEPAT) <<<"));
-    Serial.println(F("Menggunakan kompresi sprint lurus & belokan mengular (slalom)"));
-    Serial.print(F("Speed Tier Aktif: "));
-    Serial.print(fastRunSpeedTier);
-    if (fastRunSpeedTier == SPEED_TIER_SAFE) Serial.println(F(" [TIER 1: SAFE]"));
-    else if (fastRunSpeedTier == SPEED_TIER_AGGRESSIVE) Serial.println(F(" [TIER 2: AGGR]"));
-    else if (fastRunSpeedTier == SPEED_TIER_INSANE) Serial.println(F(" [TIER 3: INSANE]"));
-    Serial.println(F("=============================================="));
+    DBG_PRINTLN(F("\n=============================================="));
+    DBG_PRINTLN(F(">>> STARTING FAST RUN (JALUR TERCEPAT) <<<"));
+    DBG_PRINTLN(F("Menggunakan kompresi sprint lurus & pivot 90 presisi"));
+    DBG_PRINT(F("Speed Tier Aktif: "));
+    DBG_PRINT(fastRunSpeedTier);
+    if (fastRunSpeedTier == SPEED_TIER_SAFE) DBG_PRINTLN(F(" [TIER 1: SAFE]"));
+    else if (fastRunSpeedTier == SPEED_TIER_AGGRESSIVE) DBG_PRINTLN(F(" [TIER 2: AGGR]"));
+    else if (fastRunSpeedTier == SPEED_TIER_INSANE) DBG_PRINTLN(F(" [TIER 3: INSANE]"));
+    DBG_PRINTLN(F("=============================================="));
 
     if (!Maze::isMapped()) {
-        Serial.println(F("PERINGATAN: Peta labirin belum tersimpan di memori!"));
-        Serial.println(F("Silakan jalankan MODE 3 (Scan Maze) terlebih dahulu."));
-        Buzzer::playAlert();
-        running = false;
+        DBG_PRINTLN(F("PERINGATAN: Peta labirin belum tersimpan di memori!"));
+        DBG_PRINTLN(F("Silakan jalankan MODE 3 (Scan Maze) terlebih dahulu."));
+        abortRunWithAlert();
         return;
     }
 
@@ -580,28 +593,58 @@ void runFastRun() {
     Maze::resetPosition();
     IMU::resetYaw();
 
-    PathStep path[64];
-    uint8_t totalSteps = Maze::generateFastestPath(path, 64);
+    static constexpr uint8_t MAX_PATH_STEPS = 128;
+    PathStep path[MAX_PATH_STEPS];
+    uint8_t totalSteps = Maze::generateFastestPath(path, MAX_PATH_STEPS);
 
-    Serial.print(F("Total Langkah Jalur Tercepat: "));
-    Serial.println(totalSteps);
+    if (totalSteps == 0) {
+        DBG_PRINTLN(F("[ERROR] Jalur valid menuju Goal tidak ditemukan pada peta saat ini!"));
+        abortRunWithAlert();
+        return;
+    }
+
+    DBG_PRINT(F("Total Langkah Jalur Tercepat: "));
+    DBG_PRINTLN(totalSteps);
 
     for (uint8_t s = 0; s < totalSteps; s++) {
-        Serial.print(F(" [Langkah "));
-        Serial.print(s + 1);
-        Serial.print(F("]: "));
-        if (path[s].cmd == CMD_SPRINT) {
-            Serial.print(F("SPRINT "));
-            Serial.print(path[s].cellCount);
-            Serial.println(F(" sel"));
-        } else if (path[s].cmd == CMD_CURVE_LEFT) {
-            Serial.println(F("PIVOT BELOK KIRI 90"));
-        } else if (path[s].cmd == CMD_CURVE_RIGHT) {
-            Serial.println(F("PIVOT BELOK KANAN 90"));
-        } else if (path[s].cmd == CMD_PIVOT_180) {
-            Serial.println(F("PIVOT 180"));
-        } else if (path[s].cmd == CMD_FINISH) {
-            Serial.println(F("FINISH / GOAL"));
+        DBG_PRINT(F(" [Langkah "));
+        DBG_PRINT(s + 1);
+        DBG_PRINT(F("]: "));
+        switch (path[s].cmd) {
+            case CMD_SPRINT:
+                DBG_PRINT(F("SPRINT "));
+                DBG_PRINT(path[s].cellCount);
+                DBG_PRINTLN(F(" sel"));
+                break;
+            case CMD_CURVE_LEFT:
+                DBG_PRINTLN(F("PIVOT BELOK KIRI 90"));
+                break;
+            case CMD_CURVE_RIGHT:
+                DBG_PRINTLN(F("PIVOT BELOK KANAN 90"));
+                break;
+            case CMD_PIVOT_180:
+                DBG_PRINTLN(F("PIVOT 180"));
+                break;
+            case CMD_DIAG_ENTER_LEFT:
+                DBG_PRINTLN(F("DIAG ENTER LEFT 45"));
+                break;
+            case CMD_DIAG_ENTER_RIGHT:
+                DBG_PRINTLN(F("DIAG ENTER RIGHT 45"));
+                break;
+            case CMD_DIAG_SPRINT:
+                DBG_PRINT(F("DIAG SPRINT "));
+                DBG_PRINT(path[s].cellCount);
+                DBG_PRINTLN(F(" step"));
+                break;
+            case CMD_DIAG_EXIT_LEFT:
+                DBG_PRINTLN(F("DIAG EXIT LEFT 45"));
+                break;
+            case CMD_DIAG_EXIT_RIGHT:
+                DBG_PRINTLN(F("DIAG EXIT RIGHT 45"));
+                break;
+            case CMD_FINISH:
+                DBG_PRINTLN(F("FINISH / GOAL"));
+                break;
         }
     }
 
@@ -614,119 +657,120 @@ void runFastRun() {
 
         switch (path[i].cmd) {
             case CMD_SPRINT: {
-                Serial.print(F("Step "));
-                Serial.print(i + 1);
-                Serial.print(F(": SPRINT "));
-                Serial.print(path[i].cellCount);
-                Serial.println(F(" cells"));
-                // Kecepatan tinggi untuk sprint lurus panjang sesuai tier
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINT(F(": SPRINT "));
+                DBG_PRINT(path[i].cellCount);
+                DBG_PRINTLN(F(" cells"));
                 if (!Navigator::sprintDistance(path[i].cellCount * CELL_SIZE_MM, sprintSpd, true)) {
-                    running = false;
+                    abortRunWithAlert();
                     return;
                 }
-                int16_t nx = Maze::getX() + (path[i].cellCount * DIR_DX[Maze::getHeading()]);
-                int16_t ny = Maze::getY() + (path[i].cellCount * DIR_DY[Maze::getHeading()]);
-                Maze::setPosition((uint8_t)nx, (uint8_t)ny, Maze::getHeading());
+                int16_t nx = (int16_t)Maze::getX() + ((int16_t)path[i].cellCount * DIR_DX[Maze::getHeading()]);
+                int16_t ny = (int16_t)Maze::getY() + ((int16_t)path[i].cellCount * DIR_DY[Maze::getHeading()]);
+                if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
+                    Maze::setPosition((uint8_t)nx, (uint8_t)ny, Maze::getHeading());
+                }
                 break;
             }
 
             case CMD_CURVE_LEFT: {
-                Serial.print(F("Step "));
-                Serial.print(i + 1);
-                Serial.println(F(": BELOK PIVOT KIRI 90 DERAJAT"));
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINTLN(F(": BELOK PIVOT KIRI 90 DERAJAT"));
                 if (!Navigator::turn90(true, curveSpd)) {
-                    running = false;
+                    abortRunWithAlert();
                     return;
                 }
-                Direction newH = (Direction)((Maze::getHeading() + 3) % 4);
+                Direction newH = (Direction)(((uint8_t)Maze::getHeading() + 3) & 3);
                 Maze::setPosition(Maze::getX(), Maze::getY(), newH);
                 break;
             }
 
             case CMD_CURVE_RIGHT: {
-                Serial.print(F("Step "));
-                Serial.print(i + 1);
-                Serial.println(F(": BELOK PIVOT KANAN 90 DERAJAT"));
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINTLN(F(": BELOK PIVOT KANAN 90 DERAJAT"));
                 if (!Navigator::turn90(false, curveSpd)) {
-                    running = false;
+                    abortRunWithAlert();
                     return;
                 }
-                Direction newH = (Direction)((Maze::getHeading() + 1) % 4);
+                Direction newH = (Direction)(((uint8_t)Maze::getHeading() + 1) & 3);
                 Maze::setPosition(Maze::getX(), Maze::getY(), newH);
                 break;
             }
 
             case CMD_DIAG_ENTER_LEFT:
-                Serial.print(F("Step "));
-                Serial.print(i + 1);
-                Serial.println(F(": DIAG ENTER LEFT (Smooth 45 Curve Left)"));
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINTLN(F(": DIAG ENTER LEFT (Smooth 45 Curve Left)"));
                 if (!Navigator::smoothCurveTurn45(true, diagCurveSpd)) {
-                    running = false;
+                    abortRunWithAlert();
                     return;
                 }
                 break;
 
             case CMD_DIAG_ENTER_RIGHT:
-                Serial.print(F("Step "));
-                Serial.print(i + 1);
-                Serial.println(F(": DIAG ENTER RIGHT (Smooth 45 Curve Right)"));
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINTLN(F(": DIAG ENTER RIGHT (Smooth 45 Curve Right)"));
                 if (!Navigator::smoothCurveTurn45(false, diagCurveSpd)) {
-                    running = false;
+                    abortRunWithAlert();
                     return;
                 }
                 break;
 
             case CMD_DIAG_SPRINT:
-                Serial.print(F("Step "));
-                Serial.print(i + 1);
-                Serial.print(F(": DIAG SPRINT "));
-                Serial.print(path[i].cellCount);
-                Serial.println(F(" diagonal steps (Post Balancing)"));
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINT(F(": DIAG SPRINT "));
+                DBG_PRINT(path[i].cellCount);
+                DBG_PRINTLN(F(" diagonal steps (Post Balancing)"));
                 if (!Navigator::sprintDiagonal(path[i].cellCount, diagSprintSpd)) {
-                    running = false;
+                    abortRunWithAlert();
                     return;
                 }
                 break;
 
             case CMD_DIAG_EXIT_LEFT:
-                Serial.print(F("Step "));
-                Serial.print(i + 1);
-                Serial.println(F(": DIAG EXIT LEFT (Smooth 45 Curve Left)"));
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINTLN(F(": DIAG EXIT LEFT (Smooth 45 Curve Left)"));
                 if (!Navigator::smoothCurveTurn45(true, diagCurveSpd)) {
-                    running = false;
+                    abortRunWithAlert();
                     return;
                 }
                 break;
 
             case CMD_DIAG_EXIT_RIGHT:
-                Serial.print(F("Step "));
-                Serial.print(i + 1);
-                Serial.println(F(": DIAG EXIT RIGHT (Smooth 45 Curve Right)"));
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINTLN(F(": DIAG EXIT RIGHT (Smooth 45 Curve Right)"));
                 if (!Navigator::smoothCurveTurn45(false, diagCurveSpd)) {
-                    running = false;
+                    abortRunWithAlert();
                     return;
                 }
                 break;
 
             case CMD_PIVOT_180: {
-                Serial.print(F("Step "));
-                Serial.print(i + 1);
-                Serial.println(F(": PIVOT 180"));
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINTLN(F(": PIVOT 180"));
                 if (!Navigator::turn180(curveSpd)) {
-                    running = false;
+                    abortRunWithAlert();
                     return;
                 }
-                Direction newH = (Direction)((Maze::getHeading() + 2) % 4);
+                Direction newH = (Direction)(((uint8_t)Maze::getHeading() + 2) & 3);
                 Maze::setPosition(Maze::getX(), Maze::getY(), newH);
                 break;
             }
 
             case CMD_FINISH: {
                 uint32_t lapDuration = millis() - lapStartTime;
-                Serial.println(F("\n>>> FINISH! GOAL TERCAPAI DENGAN WAKTU TERCEPAT! <<<"));
-                Serial.print(F("STOPWATCH LAP TIME: "));
-                Serial.print((float)lapDuration / 1000.0f, 3);
-                Serial.println(F(" detik"));
+                DBG_PRINTLN(F("\n>>> FINISH! GOAL TERCAPAI DENGAN WAKTU TERCEPAT! <<<"));
+                DBG_PRINT(F("STOPWATCH LAP TIME: "));
+                DBG_PRINT((float)lapDuration / 1000.0f, 3);
+                DBG_PRINTLN(F(" detik"));
 
                 Navigator::emergencyStop();
                 Buzzer::playVictory();
@@ -737,11 +781,14 @@ void runFastRun() {
                     delay(800);
                 }
 
-                Serial.println(F("Langsung kembali ke Start (0,0)..."));
+                DBG_PRINTLN(F("Langsung kembali ke Start (0,0)..."));
                 delay(300);
 
                 returnToStartCalmly();
                 running = false;
+                if (Display::isConnected()) {
+                    Display::showMenu(selectedMenuMode, false, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
+                }
                 return;
             }
         }
@@ -749,21 +796,30 @@ void runFastRun() {
 
     Navigator::emergencyStop();
     running = false;
+    if (Display::isConnected()) {
+        Display::showMenu(selectedMenuMode, false, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
+    }
 }
 
 // ==============================================================================
-// RETURN TO START CALMLY (KEMBALI KE KOTAK (0,0) DENGAN KECEPATAN SEDANG / AMAN)
-// Menggunakan Floodfill terbalik ke Start (0,0), kecepatan 80 PWM, dan putar ke Utara
+// RETURN TO START CALMLY (KEMBALI KE KOTAK (0,0) DENGAN KECEPATAN RETURN_SPEED)
 // ==============================================================================
 void returnToStartCalmly() {
-    Serial.println(F("\n=============================================="));
-    Serial.println(F(">>> MEMULAI PERJALANAN KEMBALI KE START (0,0) <<<"));
-    Serial.println(F("Kecepatan: Sedang (80 PWM), bukan kecepatan penuh."));
-    Serial.println(F("=============================================="));
+    DBG_PRINTLN(F("\n=============================================="));
+    DBG_PRINTLN(F(">>> MEMULAI PERJALANAN KEMBALI KE START (0,0) <<<"));
+    DBG_PRINT(F("Kecepatan Return: "));
+    DBG_PRINT((int)RETURN_SPEED_FORWARD);
+    DBG_PRINTLN(F(" PWM"));
+    DBG_PRINTLN(F("=============================================="));
 
     Maze::setTarget(TARGET_START);
 
     while (running && !Maze::isAtStart()) {
+        if (UI::checkEmergencyStop()) {
+            abortRunWithAlert();
+            return;
+        }
+
         Sensors::update();
         IMU::update();
 
@@ -775,6 +831,7 @@ void returnToStartCalmly() {
 
         Action next = Maze::getNextAction();
         if (next == ACTION_STOP_GOAL) break;
+        next = applySensorRealityGuard(next, front, left, right);
 
         if (Display::isConnected()) {
             Display::showMazeStatus(Maze::getX(), Maze::getY(), Maze::getHeading(), next, false);
@@ -782,64 +839,101 @@ void returnToStartCalmly() {
 
         switch (next) {
             case ACTION_FORWARD: {
-                bool stopAtEnd = true;
-                if (left && right && !front) {
-                    int8_t nx = Maze::getX() + DIR_DX[Maze::getHeading()];
-                    int8_t ny = Maze::getY() + DIR_DY[Maze::getHeading()];
-                    if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-                        if (!(nx == 0 && ny == 0) && 
-                            !Maze::hasWallAt(nx, ny, Maze::getHeading()) && 
-                            Sensors::getFiltered().frontCenter < (DEFAULT_WALL_FRONT_THRESHOLD - 50)) {
-                            stopAtEnd = false;
-                        }
-                    }
+                bool stopAtEnd = !(left && right && !front && canCruiseThroughNextCell(Maze::getHeading()));
+                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, stopAtEnd)) {
+                    abortRunWithAlert();
+                    return;
                 }
-                Navigator::moveForwardCell(RETURN_SPEED_FORWARD, stopAtEnd);
                 Maze::applyAction(ACTION_FORWARD);
                 if (stopAtEnd) delay(30);
                 break;
             }
-            case ACTION_TURN_LEFT:
-                Navigator::turn90(true, RETURN_SPEED_TURN);
+            case ACTION_TURN_LEFT: {
+                if (!Navigator::turn90(true, RETURN_SPEED_TURN)) {
+                    abortRunWithAlert();
+                    return;
+                }
                 Maze::applyAction(ACTION_TURN_LEFT);
                 delay(30);
-                Navigator::moveForwardCell(RETURN_SPEED_FORWARD, true);
+                if (Sensors::hasWallFront()) {
+                    Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
+                    Maze::updateDistances();
+                    break;
+                }
+                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, true)) {
+                    abortRunWithAlert();
+                    return;
+                }
                 Maze::applyAction(ACTION_FORWARD);
                 delay(30);
                 break;
-            case ACTION_TURN_RIGHT:
-                Navigator::turn90(false, RETURN_SPEED_TURN);
+            }
+            case ACTION_TURN_RIGHT: {
+                if (!Navigator::turn90(false, RETURN_SPEED_TURN)) {
+                    abortRunWithAlert();
+                    return;
+                }
                 Maze::applyAction(ACTION_TURN_RIGHT);
                 delay(30);
-                Navigator::moveForwardCell(RETURN_SPEED_FORWARD, true);
+                if (Sensors::hasWallFront()) {
+                    Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
+                    Maze::updateDistances();
+                    break;
+                }
+                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, true)) {
+                    abortRunWithAlert();
+                    return;
+                }
                 Maze::applyAction(ACTION_FORWARD);
                 delay(30);
                 break;
-            case ACTION_TURN_AROUND:
-                Navigator::turn180(RETURN_SPEED_TURN);
+            }
+            case ACTION_TURN_AROUND: {
+                if (!Navigator::turn180(RETURN_SPEED_TURN)) {
+                    abortRunWithAlert();
+                    return;
+                }
                 Maze::applyAction(ACTION_TURN_AROUND);
                 delay(30);
-                Navigator::moveForwardCell(RETURN_SPEED_FORWARD, true);
+                if (Sensors::hasWallFront()) {
+                    Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
+                    Maze::updateDistances();
+                    break;
+                }
+                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, true)) {
+                    abortRunWithAlert();
+                    return;
+                }
                 Maze::applyAction(ACTION_FORWARD);
                 delay(30);
                 break;
+            }
             default:
                 break;
         }
     }
 
+    // Jika dibatalkan atau belum tiba di (0,0), jangan orientasi / jangan simpan Flash
+    if (!running || !Maze::isAtStart()) {
+        Navigator::emergencyStop();
+        return;
+    }
+
     // Orientasikan robot menghadap UTARA saat tiba di kotak (0,0)
     Direction h = Maze::getHeading();
+    bool orientOk = true;
     if (h == DIR_SOUTH) {
-        Navigator::turn180(RETURN_SPEED_TURN);
-        Maze::setPosition(0, 0, DIR_NORTH);
+        orientOk = Navigator::turn180(RETURN_SPEED_TURN);
     } else if (h == DIR_WEST) {
-        Navigator::turn90(false, RETURN_SPEED_TURN);
-        Maze::setPosition(0, 0, DIR_NORTH);
+        orientOk = Navigator::turn90(false, RETURN_SPEED_TURN);
     } else if (h == DIR_EAST) {
-        Navigator::turn90(true, RETURN_SPEED_TURN);
-        Maze::setPosition(0, 0, DIR_NORTH);
+        orientOk = Navigator::turn90(true, RETURN_SPEED_TURN);
     }
+    if (!orientOk) {
+        abortRunWithAlert();
+        return;
+    }
+    Maze::setPosition(0, 0, DIR_NORTH);
 
     Navigator::emergencyStop();
     Buzzer::beep(2400, 250);
@@ -850,28 +944,28 @@ void returnToStartCalmly() {
         Display::showMazeStatus(0, 0, DIR_NORTH, ACTION_STOP_GOAL, true);
     }
 
-    Serial.println(F("\n========================================================"));
-    Serial.println(F(">>> ROBOT BERHASIL KEMBALI DI START (0,0) DENGAN AMAN! <<<"));
-    Serial.println(F("Orientasi: Menghadap UTARA. Siap untuk Start berikutnya!"));
-    Serial.println(F("========================================================"));
+    DBG_PRINTLN(F("\n========================================================"));
+    DBG_PRINTLN(F(">>> ROBOT BERHASIL KEMBALI DI START (0,0) DENGAN AMAN! <<<"));
+    DBG_PRINTLN(F("Orientasi: Menghadap UTARA. Siap untuk Start berikutnya!"));
+    DBG_PRINTLN(F("========================================================"));
 }
 
 void runCalibration() {
-    Serial.println(F("\n>>> STARTING CALIBRATION <<<"));
-    Serial.println(F("Keep the micromouse stationary inside a standard maze cell..."));
+    DBG_PRINTLN(F("\n>>> STARTING CALIBRATION <<<"));
+    DBG_PRINTLN(F("Keep the micromouse stationary inside a standard maze cell..."));
     if (Display::isConnected()) {
         Display::showCalibration("Calibrating Gyro...", false);
     }
     Buzzer::beep(1000, 100);
     delay(1000);
 
-    Serial.println(F("Calibrating Gyro bias..."));
+    DBG_PRINTLN(F("Calibrating Gyro bias..."));
     IMU::calibrate();
 
     if (Display::isConnected()) {
         Display::showCalibration("Calibrating IR...", false);
     }
-    Serial.println(F("Calibrating IR Sensor thresholds..."));
+    DBG_PRINTLN(F("Calibrating IR Sensor thresholds..."));
     Sensors::calibrateThresholds();
 
     if (Display::isConnected()) {
@@ -881,21 +975,26 @@ void runCalibration() {
     }
 
     Buzzer::playConfirm();
-    Serial.println(F(">>> CALIBRATION COMPLETE! <<<"));
+    DBG_PRINTLN(F(">>> CALIBRATION COMPLETE! <<<"));
     running = false;
 }
 
 // ==============================================================================
 // START SELECTED MODE (START DENGAN HITUNG MUNDUR & KALIBRASI GYRO OTOMATIS)
 // Pengguna memilih mode SEBELUM robot ditaruh. Saat ditaruh di kotak Start,
-// pengguna tinggal tekan SW2 (START). Sistem memberikan jeda 2 detik hitung mundur
+// pengguna tinggal tekan SW4 (START). Sistem memberikan jeda ~2 detik hitung mundur
 // (agar tangan sempat dilepas) lalu mengunci nol-bias Gyro MPU6050 di lantai sel.
 // ==============================================================================
 void startSelectedMode() {
-    // 1. LiPo Low-Voltage Cutoff Protection (Kunci motor jika tegangan kritis < 3.15V)
-    if (Battery::isCritical()) {
-        Serial.println(F("\n[CRITICAL ERROR] TEGANGAN BATERAI DI BAWAH 3.15V!"));
-        Serial.println(F("Motor dikunci untuk melindungi sel LiPo dari over-discharge!"));
+    // 1. LiPo Low-Voltage Cutoff Protection (hanya blokir mode yang menggerakkan motor)
+    bool needsMotors = (selectedMenuMode == MODE_WALL_FOLLOWER ||
+                        selectedMenuMode == MODE_SCAN_MAZE ||
+                        selectedMenuMode == MODE_FAST_RUN);
+    if (needsMotors && Battery::isCritical()) {
+        DBG_PRINT(F("\n[CRITICAL ERROR] TEGANGAN BATERAI DI BAWAH "));
+        DBG_PRINT(BATTERY_CRITICAL_VOLTAGE, 2);
+        DBG_PRINTLN(F("V!"));
+        DBG_PRINTLN(F("Motor dikunci untuk melindungi sel LiPo dari over-discharge!"));
         if (Display::isConnected()) {
             Display::showCalibration("LOW BATT CRITICAL!", true);
         }
@@ -908,12 +1007,12 @@ void startSelectedMode() {
     }
 
     if (Battery::getVoltage() < 0.8f) {
-        Serial.println(F("[INFO] Mode berjalan tanpa baterai (daya USB / bench test)."));
+        DBG_PRINTLN(F("[INFO] Mode berjalan tanpa baterai (daya USB / bench test)."));
     }
 
     if (selectedMenuMode == MODE_FAST_RUN && !Maze::isMapped()) {
-        Serial.println(F("\nPERINGATAN: Peta labirin belum tersimpan di memori!"));
-        Serial.println(F("Silakan jalankan MODE 3 (Scan Maze) terlebih dahulu."));
+        DBG_PRINTLN(F("\nPERINGATAN: Peta labirin belum tersimpan di memori!"));
+        DBG_PRINTLN(F("Silakan jalankan MODE 3 (Scan Maze) terlebih dahulu."));
         Buzzer::playAlert();
         running = false;
         return;
@@ -922,8 +1021,8 @@ void startSelectedMode() {
     running = true;
     UI::resetEmergencyStop();
     Buzzer::playConfirm();
-    Serial.print(F("\n>>> STARTING MODE "));
-    Serial.println(selectedMenuMode);
+    DBG_PRINT(F("\n>>> STARTING MODE "));
+    DBG_PRINTLN(selectedMenuMode);
 
     if (selectedMenuMode == MODE_SCAN_MAZE || selectedMenuMode == MODE_FAST_RUN) {
         Maze::resetPosition();
@@ -931,18 +1030,26 @@ void startSelectedMode() {
             Maze::resetWalls(); // Reset peta dinding agar scan baru dimulai dari peta bersih
         }
 
-        Serial.println(F("Robot ditaruh di sel Start (0,0). Lepaskan tangan Anda..."));
+        DBG_PRINTLN(F("Robot ditaruh di sel Start (0,0). Lepaskan tangan Anda..."));
         if (Display::isConnected()) {
             Display::showCalibration("HAND CLEARANCE...", false);
         }
 
-        // Detik 1: Beep peringatan tangan dilepaskan dari bodi robot + Auto Ambient Light Calibration
+        // Detik 1: Beep peringatan tangan dilepaskan + Auto Ambient Light Calibration
         Buzzer::beep(1700, 60);
+        if (UI::checkEmergencyStop()) {
+            abortRunWithAlert();
+            return;
+        }
         if (Display::isConnected()) {
             Display::showCalibration("CALIB AMBIENT...", false);
         }
         Sensors::calibrateAmbient(60);
         delay(200);
+        if (UI::checkEmergencyStop()) {
+            abortRunWithAlert();
+            return;
+        }
 
         // Detik 2: Penguncian Nol-Bias Gyro MPU6050 di Lantai Sel Start (Diam Stabil)
         if (Display::isConnected()) {
@@ -950,9 +1057,17 @@ void startSelectedMode() {
         }
         Buzzer::beep(2000, 60);
         delay(200);
+        if (UI::checkEmergencyStop()) {
+            abortRunWithAlert();
+            return;
+        }
         IMU::calibrate();
         IMU::resetYaw();
         delay(150);
+        if (UI::checkEmergencyStop()) {
+            abortRunWithAlert();
+            return;
+        }
 
         // Pastikan Yaw MPU6050 terkunci di 0.00° dan reset status rem darurat sebelum berangkat
         IMU::resetYaw();
@@ -962,11 +1077,12 @@ void startSelectedMode() {
         lapStartTime = millis();
         Buzzer::beep(2500, 180);
         UI::blinkAll(2, 40);
-        Serial.println(F(">>> GO! ROBOT BERANGKAT! <<<"));
+        DBG_PRINTLN(F(">>> GO! ROBOT BERANGKAT! <<<"));
     }
 }
 
 void handleSerialCommands() {
+#if ENABLE_SERIAL_DEBUG
     if (!Serial.available()) return;
     String cmd = Serial.readStringUntil('\n');
     cmd.trim();
@@ -1008,63 +1124,66 @@ void handleSerialCommands() {
         startSelectedMode();
         if (Display::isConnected()) Display::showMenu(selectedMenuMode, running, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
     } else if (cmd == "stop" || cmd == "s") {
-        running = false;
-        Navigator::emergencyStop();
-        Buzzer::playAlert();
-        if (Display::isConnected()) Display::showMenu(selectedMenuMode, running, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
+        abortRunWithAlert();
     } else if (cmd == "map") {
         Maze::printMaze();
     } else if (cmd == "buzzer on" || cmd == "buzzer 1") {
         Buzzer::setEnabled(true);
-        Serial.println(F("[BUZZER] DI-AKTIFKAN (ON)"));
+        DBG_PRINTLN(F("[BUZZER] DI-AKTIFKAN (ON)"));
     } else if (cmd == "buzzer off" || cmd == "buzzer 0") {
         Buzzer::setEnabled(false);
-        Serial.println(F("[BUZZER] DI-NONAKTIFKAN (OFF)"));
+        DBG_PRINTLN(F("[BUZZER] DI-NONAKTIFKAN (OFF)"));
     } else if (cmd == "sim") {
-        Serial.println(F("\n--- SIMULASI FLOODFILL SOLVER ---"));
+        DBG_PRINTLN(F("\n--- SIMULASI FLOODFILL SOLVER ---"));
         Maze::resetPosition();
         Maze::setTarget(TARGET_GOAL);
         Maze::updateDistances();
-        Serial.print(F("Posisi Awal: ("));
-        Serial.print(Maze::getX());
-        Serial.print(F(","));
-        Serial.print(Maze::getY());
-        Serial.println(F(")"));
+        DBG_PRINT(F("Posisi Awal: ("));
+        DBG_PRINT(Maze::getX());
+        DBG_PRINT(F(","));
+        DBG_PRINT(Maze::getY());
+        DBG_PRINTLN(F(")"));
         Action nextAct = Maze::getNextAction();
-        Serial.print(F("Rekomendasi Action Pertama: "));
+        DBG_PRINT(F("Rekomendasi Action Pertama: "));
         switch (nextAct) {
-            case ACTION_FORWARD: Serial.println(F("MAJU (ACTION_FORWARD)")); break;
-            case ACTION_TURN_LEFT: Serial.println(F("BELOK KIRI (ACTION_TURN_LEFT)")); break;
-            case ACTION_TURN_RIGHT: Serial.println(F("BELOK KANAN (ACTION_TURN_RIGHT)")); break;
-            case ACTION_TURN_AROUND: Serial.println(F("PUTAR BALIK (ACTION_TURN_AROUND)")); break;
-            case ACTION_STOP_GOAL: Serial.println(F("STOP DI GOAL (ACTION_STOP_GOAL)")); break;
+            case ACTION_FORWARD: DBG_PRINTLN(F("MAJU (ACTION_FORWARD)")); break;
+            case ACTION_TURN_LEFT: DBG_PRINTLN(F("BELOK KIRI (ACTION_TURN_LEFT)")); break;
+            case ACTION_TURN_RIGHT: DBG_PRINTLN(F("BELOK KANAN (ACTION_TURN_RIGHT)")); break;
+            case ACTION_TURN_AROUND: DBG_PRINTLN(F("PUTAR BALIK (ACTION_TURN_AROUND)")); break;
+            case ACTION_STOP_GOAL: DBG_PRINTLN(F("STOP DI GOAL (ACTION_STOP_GOAL)")); break;
         }
         Maze::printMaze();
     } else if (cmd == "motor" || cmd == "test") {
-        Serial.println(F("\n--- TES MOTOR DRV8833 (MAJU 1.5 DETIK @ 160 PWM) ---"));
+        DBG_PRINTLN(F("\n--- TES MOTOR DRV8833 (MAJU 1.5 DETIK @ 160 PWM) ---"));
         Motors::enable();
         Motors::setSpeeds(160, 160);
         delay(1500);
         Motors::brake();
         delay(50);
         Motors::disable();
-        Serial.println(F(">>> Tes Motor Selesai! <<<"));
+        DBG_PRINTLN(F(">>> Tes Motor Selesai! <<<"));
     }
+#endif
 }
 
 void loop() {
     UI::update();
     handleSerialCommands();
 
-    // Check low battery (Non-blocking: tidak membekukan loop() dengan delay(500))
+    // Check low battery secara periodik (tiap 500ms) agar tidak menghambat loop utama
+    // Buzzer peringatan hanya berbunyi saat IDLE agar tidak memblokir kendali motor saat berjalan!
+    static uint32_t lastBatCheck = 0;
     static uint32_t lastLowBatWarn = 0;
-    if (Battery::isLow()) {
+    if (millis() - lastBatCheck >= 500) {
+        lastBatCheck = millis();
+        if (Battery::isLow()) {
 #if ENABLE_LEDS
-        UI::setLed2(true);
+            UI::setLed2(true);
 #endif
-        if (millis() - lastLowBatWarn > 4000) {
-            lastLowBatWarn = millis();
-            Buzzer::beep(600, 80);
+            if (!running && (millis() - lastLowBatWarn > 4000)) {
+                lastLowBatWarn = millis();
+                Buzzer::beep(600, 80);
+            }
         }
     }
 
@@ -1073,11 +1192,10 @@ void loop() {
     if (UI::wasButtonClicked(BTN_SW1)) {
         selectedMenuMode++;
         if (selectedMenuMode > 5) selectedMenuMode = 1;
-        Serial.print(F("Selected Mode: "));
-        Serial.println(selectedMenuMode);
+        DBG_PRINT(F("Selected Mode: "));
+        DBG_PRINTLN(selectedMenuMode);
 
 #if ENABLE_LEDS
-        // Jika ENABLE_LEDS true: Setel juga pola visual LED sesuai mode
         switch (selectedMenuMode) {
             case MODE_TEST_DIAGNOSTICS: // Mode 1: LED1 ON, LED2 OFF
                 UI::setLed1(true);
@@ -1109,7 +1227,6 @@ void loop() {
 #endif
 
         // Audio feedback: Buzzer SELALU berbunyi bip N kali sesuai nomor mode terpilih!
-        // Mode 1: 1 bip, Mode 2: 2 bip, Mode 3: 3 bip, Mode 4: 4 bip, Mode 5: 5 bip
         for (uint8_t b = 0; b < selectedMenuMode; b++) {
             Buzzer::beep(2000, 80);
             delay(50);
@@ -1120,15 +1237,14 @@ void loop() {
         }
     }
 
-    // SW4: START / STOP (Tombol Utama Start / Stop Jalan - PC14 - Sesuai Display "SW4 to START")
+    // SW4: START / STOP (Tombol Utama Start / Stop Jalan - PC14)
     if (UI::wasButtonClicked(BTN_SW4)) {
         if (!running) {
             startSelectedMode();
         } else {
-            running = false;
-            Navigator::emergencyStop();
-            Buzzer::playAlert();
-            Serial.println(F(">>> STOPPED BY SW4 <<<"));
+            DBG_PRINTLN(F(">>> STOPPED BY SW4 <<<"));
+            abortRunWithAlert();
+            return;
         }
 
         if (Display::isConnected()) {
@@ -1138,14 +1254,8 @@ void loop() {
 
     // SW3: EMERGENCY BRAKE (Rem Darurat Utama - PC15)
     if (UI::wasButtonClicked(BTN_SW3)) {
-        running = false;
-        Navigator::emergencyStop();
-        Buzzer::playAlert();
-        Serial.println(F(">>> EMERGENCY BRAKE ACTIVATED (SW3) <<<"));
-
-        if (Display::isConnected()) {
-            Display::showMenu(selectedMenuMode, running, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
-        }
+        DBG_PRINTLN(F(">>> EMERGENCY BRAKE ACTIVATED (SW3) <<<"));
+        abortRunWithAlert();
     }
 
     // SW2: Cycle Speed Tier (jika di Menu Mode 4) ATAU In-Situ Calibration shortcut (PB12)
@@ -1153,8 +1263,8 @@ void loop() {
         if (!running && selectedMenuMode == MODE_FAST_RUN) {
             fastRunSpeedTier++;
             if (fastRunSpeedTier > SPEED_TIER_INSANE) fastRunSpeedTier = SPEED_TIER_SAFE;
-            Serial.print(F("Fast Run Speed Tier diubah ke: TIER "));
-            Serial.println(fastRunSpeedTier);
+            DBG_PRINT(F("Fast Run Speed Tier diubah ke: TIER "));
+            DBG_PRINTLN(fastRunSpeedTier);
             // Beep indicator sesuai tier (1 beep = Safe, 2 beeps = Aggr, 3 beeps = Insane)
             for (uint8_t t = 0; t < fastRunSpeedTier; t++) {
                 Buzzer::beep(2400 + (t * 200), 50);

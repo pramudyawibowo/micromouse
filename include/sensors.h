@@ -14,6 +14,7 @@ class Sensors {
 public:
     static void init();
     static void update();
+    static void flushFilter(); // Reset EMA langsung ke pembacaan raw terbaru (misal selesai belok 90°/180°)
     
     static IRSensorData getRaw();
     static IRSensorData getFiltered();

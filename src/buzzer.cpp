@@ -27,7 +27,7 @@ void Buzzer::tonePlay(uint16_t freq, uint16_t durationMs) {
     if (!_enabled || freq == 0) {
         return;
     }
-    // High-resolution software or timer tone for reliable sound across boards
+    // High-resolution software tone for reliable sound across boards
     uint32_t periodUs = 1000000UL / freq;
     uint32_t halfPeriod = periodUs / 2;
     uint32_t cycles = (uint32_t)freq * durationMs / 1000UL;
@@ -82,8 +82,8 @@ void Buzzer::playAlert() {
 
 void Buzzer::playVictory() {
     if (!_enabled) return;
-    uint16_t notes[] = {1318, 1318, 1318, 1046, 1318, 1568, 784};
-    uint16_t durations[] = {100, 100, 100, 80, 120, 180, 220};
+    static const uint16_t notes[] = {1318, 1318, 1318, 1046, 1318, 1568, 784};
+    static const uint16_t durations[] = {100, 100, 100, 80, 120, 180, 220};
     for (size_t i = 0; i < sizeof(notes) / sizeof(notes[0]); i++) {
         tonePlay(notes[i], durations[i]);
         delay(40);

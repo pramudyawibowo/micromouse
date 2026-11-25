@@ -75,7 +75,7 @@ void Display::showSplash(float batteryVolt) {
     oled.setCursor(25, 8);
     oled.println(F("STM32F411CEU6"));
     oled.setTextSize(2);
-    oled.setCursor(8, 22);
+    oled.setCursor(4, 22);
     oled.println(F("MICROMOUSE"));
     oled.setTextSize(1);
     oled.setCursor(40, 42);
@@ -92,10 +92,10 @@ void Display::showMenu(uint8_t mode, bool isRunning, float batteryVolt, uint8_t 
     if (!connected) return;
     oled.clearDisplay();
 
-    // Top status bar
+    // Top status bar (maks 21 karakter per baris @ textSize 1)
     oled.setTextSize(1);
     oled.setCursor(0, 0);
-    oled.print(F("MODE: "));
+    oled.print(F("MODE:"));
     oled.print(mode);
     oled.print(F(" ["));
     oled.print(batteryVolt, 1);
@@ -122,27 +122,27 @@ void Display::showMenu(uint8_t mode, bool isRunning, float batteryVolt, uint8_t 
             oled.println(F("corridor navigation"));
             break;
         case 3:
-            oled.println(F(">> SCAN & SAVE MAZE <<"));
+            oled.println(F(">> SCAN & SAVE <<"));
             oled.setCursor(0, 26);
             oled.println(F("Floodfill mapping"));
             oled.setCursor(0, 36);
             oled.println(F("Explore & Save Flash"));
             break;
         case 4:
-            oled.println(F(">> FAST RUN (MENGULAR) <<"));
+            oled.println(F(">> FAST RUN <<"));
             oled.setCursor(0, 26);
             if (speedTier == SPEED_TIER_SAFE) {
-                oled.println(F("Speed: [TIER 1: SAFE]"));
+                oled.println(F("Tier 1: SAFE"));
                 oled.setCursor(0, 36);
-                oled.println(F("180 PWM sprint (0% slip)"));
+                oled.println(F("180 PWM sprint"));
             } else if (speedTier == SPEED_TIER_INSANE) {
-                oled.println(F("Speed: [TIER 3: INSANE]"));
+                oled.println(F("Tier 3: INSANE"));
                 oled.setCursor(0, 36);
                 oled.println(F("250 PWM max attack"));
             } else {
-                oled.println(F("Speed: [TIER 2: AGGR]"));
+                oled.println(F("Tier 2: AGGRESSIVE"));
                 oled.setCursor(0, 36);
-                oled.println(F("220 PWM sprint (Fast)"));
+                oled.println(F("220 PWM sprint"));
             }
             break;
         case 5:
@@ -248,8 +248,8 @@ void Display::showMazeStatus(uint8_t x, uint8_t y, Direction dir, Action nextAct
     oled.print(y);
     oled.print(F(") "));
 
-    const char* dirStr[4] = {"N", "E", "S", "W"};
-    oled.println(dirStr[dir]);
+    static const char* const dirStr[4] = {"N", "E", "S", "W"};
+    oled.println(dirStr[(uint8_t)dir & 3]);
 
     // Next action
     oled.setTextSize(1);
@@ -281,6 +281,7 @@ void Display::showFastRunStep(uint8_t step, uint8_t totalSteps, PathCommand cmd,
     oled.println(F("]"));
     oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
 
+    // textSize(2) = 12px/char -> maksimal 10 karakter per baris (120px)
     oled.setTextSize(2);
     oled.setCursor(0, 18);
     switch (cmd) {
@@ -291,20 +292,20 @@ void Display::showFastRunStep(uint8_t step, uint8_t totalSteps, PathCommand cmd,
             oled.setTextSize(1);
             oled.setCursor(0, 38);
             oled.print(F("Distance: "));
-            oled.print(count * 180);
+            oled.print((uint16_t)count * 180);
             oled.println(F(" mm"));
             break;
         case CMD_CURVE_LEFT:
-            oled.println(F("MENGULAR <"));
+            oled.println(F("TURN 90 <"));
             oled.setTextSize(1);
             oled.setCursor(0, 38);
-            oled.println(F("Slalom Curve Left 90"));
+            oled.println(F("Pivot Left 90 deg"));
             break;
         case CMD_CURVE_RIGHT:
-            oled.println(F("MENGULAR >"));
+            oled.println(F("TURN 90 >"));
             oled.setTextSize(1);
             oled.setCursor(0, 38);
-            oled.println(F("Slalom Curve Right 90"));
+            oled.println(F("Pivot Right 90 deg"));
             break;
         case CMD_DIAG_ENTER_LEFT:
             oled.println(F("DIAG ENT <"));
@@ -316,7 +317,7 @@ void Display::showFastRunStep(uint8_t step, uint8_t totalSteps, PathCommand cmd,
             oled.println(F("DIAG ENT >"));
             oled.setTextSize(1);
             oled.setCursor(0, 38);
-            oled.println(F("Curve 45 Right -> Diag"));
+            oled.println(F("Curve 45 Right->Diag"));
             break;
         case CMD_DIAG_SPRINT:
             oled.print(F("DIAG "));
@@ -347,10 +348,10 @@ void Display::showFastRunStep(uint8_t step, uint8_t totalSteps, PathCommand cmd,
             oled.println(F("Turn Around"));
             break;
         case CMD_FINISH:
-            oled.println(F("GOAL REACHED"));
+            oled.println(F("FINISH!"));
             oled.setTextSize(1);
             oled.setCursor(0, 38);
-            oled.println(F("Maximum Speed Finish!"));
+            oled.println(F("Goal Reached!"));
             break;
     }
 
@@ -382,6 +383,7 @@ void Display::showCalibration(const char* stepName, bool isDone) {
 
 void Display::drawMiniMap(uint8_t robotX, uint8_t robotY, Direction heading, uint8_t startX, uint8_t startY) {
     if (!connected) return;
+    (void)heading;
 
     // Hitung ukuran sel piksel dinamis agar pas memenuhi area layar 64x64
     const uint8_t maxDim = (MAZE_WIDTH > MAZE_HEIGHT) ? MAZE_WIDTH : MAZE_HEIGHT;
@@ -460,10 +462,8 @@ void Display::showLapResult(uint32_t lapTimeMs, uint8_t speedTier, bool isGoal) 
     oled.setCursor(0, 53);
     oled.println(F("SW4:MENU"));
 
-    // Sisi Kanan: Mini-Map Labirin 16x16
+    // Sisi Kanan: Mini-Map Labirin
     drawMiniMap(Maze::getX(), Maze::getY(), Maze::getHeading(), 64, 0);
 
     oled.display();
 }
-
-

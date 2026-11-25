@@ -47,7 +47,18 @@
 // SAKLAR KONTROL SERIAL MONITOR & LED1 (PA11):
 // - Set true  : Aktifkan Serial Monitor lewat kabel USB untuk debugging (COM port aktif normal)
 // - Set false : Matikan Serial Monitor; USB dilepas penuh sehingga PA11 berfungsi sebagai LED1
+#ifndef ENABLE_SERIAL_DEBUG
 #define ENABLE_SERIAL_DEBUG false
+#endif
+
+// Macro logging aman: tidak pernah menyentuh peripheral USB CDC saat ENABLE_SERIAL_DEBUG == false
+#if ENABLE_SERIAL_DEBUG
+#define DBG_PRINT(...)     Serial.print(__VA_ARGS__)
+#define DBG_PRINTLN(...)   Serial.println(__VA_ARGS__)
+#else
+#define DBG_PRINT(...)     ((void)0)
+#define DBG_PRINTLN(...)   ((void)0)
+#endif
 
 // SAKLAR KONTROL STATUS LED (LED1 PA11 & LED2 PB3):
 // - Set true  : Aktifkan LED kanan & kiri untuk indikator visual mode dan deteksi dinding
@@ -136,7 +147,7 @@
 #define ENCODER_HARDWARE_CONFIG  ENCODER_MODE_AUTO
 
 // Estimasi Waktu Tempuh 1 Sel (180mm) untuk Motor N20 Tanpa Encoder (milidetik)
-// Disesuaikan agar pergerakan sel gesit dan lincah (~200mm/s @ 185 PWM)
+// Disesuaikan agar pergerakan sel gesit dan lincah (~200mm/s @ 175 PWM)
 #define TIME_PER_CELL_NOMINAL_MS 900
 
 // Flash Memory Persistence (Sector 5 on F401 256KB @ 0x08020000; Sector 7 on F411 512KB @ 0x08060000)
@@ -163,11 +174,11 @@
 // --- MOTION SPEEDS & TUNING CONSTANTS (STRICT FLOOR: TIDAK PERNAH < 150 PWM) ---
 // Mode 3: Scan / Exploration Mode
 #define SCAN_SPEED_FORWARD     175.0f  // PWM kecepatan maju saat scan (gesit, lincah & bertenaga)
-#define SCAN_SPEED_TURN        160.0f  // PWM belok pivot 90/180 derajat di tempat (cepat, bertenaga & anti-stall)
+#define SCAN_SPEED_TURN        160.0f  // PWM belok pivot 90/180 derajat di tempat (dinaikkan min 170 PWM di turn90)
 
-// Mode 4: Fast Run Mode (Fokus: Jalur Tercepat, High Speed Sprint & Slalom Mengular)
+// Mode 4: Fast Run Mode (Fokus: Jalur Tercepat, High Speed Sprint & Pivot Presisi)
 #define FAST_RUN_SPRINT_SPEED       240.0f  // PWM sprint kecepatan tinggi pada lintasan lurus multi-sel
-#define FAST_RUN_CURVE_SPEED        185.0f  // PWM belokan kurva halus mengular (slalom) 90 derajat tanpa henti
+#define FAST_RUN_CURVE_SPEED        185.0f  // PWM belokan kurva / pivot cepat 90 derajat
 #define FAST_RUN_DIAG_SPRINT_SPEED  245.0f  // PWM sprint kecepatan tinggi pada lintasan diagonal 45 derajat
 #define FAST_RUN_DIAG_CURVE_SPEED   175.0f  // PWM belokan kurva halus 45 derajat (masuk/keluar diagonal)
 
@@ -201,10 +212,10 @@
 // ==============================================================================
 // ADVANCED COMPETITION TUNING CONSTANTS (7 FITUR UNGGULAN MICROMOUSE)
 // ==============================================================================
-// 1. Fast Run Speed Tiers (Tingkat Kecepatan Fast Run, dipilih via SW3)
-#define SPEED_TIER_SAFE             1       // Tier 1: Aman & Stabil (180 PWM sprint, 160 PWM slalom)
-#define SPEED_TIER_AGGRESSIVE       2       // Tier 2: Agresif Cepat (220 PWM sprint, 170 PWM slalom) - Default
-#define SPEED_TIER_INSANE           3       // Tier 3: Maksimum Serang (250 PWM sprint, 195 PWM slalom)
+// 1. Fast Run Speed Tiers (Tingkat Kecepatan Fast Run, dipilih via SW2 di Mode 4)
+#define SPEED_TIER_SAFE             1       // Tier 1: Aman & Stabil (180 PWM sprint, 160 PWM belok)
+#define SPEED_TIER_AGGRESSIVE       2       // Tier 2: Agresif Cepat (220 PWM sprint, 170 PWM belok) - Default
+#define SPEED_TIER_INSANE           3       // Tier 3: Maksimum Serang (250 PWM sprint, 195 PWM belok)
 
 // Kecepatan Tier 1 (Safe - Semua Kecepatan >= 150 PWM)
 #define TIER1_SPRINT_SPEED          180.0f
@@ -233,9 +244,8 @@
 #define STALL_MIN_PROGRESS_MM       2.0f    // Pergerakan minimal roda dalam periode STALL_TIMEOUT_MS
 
 // 4. Proteksi Baterai LiPo Kritis
-#define BATTERY_CRITICAL_VOLTAGE    3.5f   // Batas tegangan kritis LiPo 1S: Tolak start motor jika di bawah nilai ini
-#define BATTERY_LOW_VOLTAGE         3.6f   // Batas tegangan rendah peringatan
+#define BATTERY_CRITICAL_VOLTAGE    3.50f   // Batas tegangan kritis LiPo 1S: Tolak start motor jika di bawah nilai ini
+#define BATTERY_LOW_VOLTAGE         3.60f   // Batas tegangan rendah peringatan
 
 // 5. Turn-Penalty Floodfill Cost
-#define TURN_PENALTY_COST           15      // Penalti bobot belokan (setara 1.5 sel) agar solver memilih jalur minim belok
-
+#define TURN_PENALTY_COST           15      // Penalti bobot belokan (setara 1.5 sel) pada State-Space Floodfill

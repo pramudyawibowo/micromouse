@@ -18,10 +18,12 @@ void IMU::writeRegister(uint8_t reg, uint8_t val) {
 uint8_t IMU::readRegister(uint8_t reg) {
     Wire.beginTransmission(activeAddr);
     Wire.write(reg);
-    Wire.endTransmission(false);
+    if (Wire.endTransmission(false) != 0) {
+        return 0;
+    }
     Wire.requestFrom((uint8_t)activeAddr, (uint8_t)1);
     if (Wire.available()) {
-        return Wire.read();
+        return (uint8_t)Wire.read();
     }
     return 0;
 }
@@ -44,11 +46,18 @@ bool IMU::init() {
         }
     }
 
+    // Verifikasi dasar register WHO_AM_I (0x75): tolak 0x00 / 0xFF (bus error / non-MPU)
+    uint8_t whoAmI = readRegister(0x75);
+    if (whoAmI == 0x00 || whoAmI == 0xFF) {
+        available = false;
+        return false;
+    }
+
     // Bangunkan MPU6050 / MPU6500 dari sleep mode: tulis 0 ke PWR_MGMT_1 (0x6B)
     writeRegister(0x6B, 0x00);
     delay(20);
 
-    // Konfigurasi Clock source Auto-Select (PLL Gyro Z lebih stabil daripada internal 8MHz RC)
+    // Konfigurasi Clock source Auto-Select (PLL Gyro X/Z lebih stabil daripada internal 8MHz RC)
     writeRegister(0x6B, 0x01);
     delay(10);
 
@@ -70,20 +79,28 @@ void IMU::calibrate() {
     if (!available) return;
 
     int32_t sum = 0;
+    int validSamples = 0;
     const int samples = 150;
     for (int i = 0; i < samples; i++) {
         Wire.beginTransmission(activeAddr);
         Wire.write(0x47); // GYRO_ZOUT_H
-        Wire.endTransmission(false);
-        Wire.requestFrom((uint8_t)activeAddr, (uint8_t)2);
-        if (Wire.available() >= 2) {
-            int16_t gzRaw = (Wire.read() << 8) | Wire.read();
-            sum += gzRaw;
+        if (Wire.endTransmission(false) == 0) {
+            Wire.requestFrom((uint8_t)activeAddr, (uint8_t)2);
+            if (Wire.available() >= 2) {
+                uint8_t hi = (uint8_t)Wire.read();
+                uint8_t lo = (uint8_t)Wire.read();
+                int16_t gzRaw = (int16_t)(((uint16_t)hi << 8) | lo);
+                sum += gzRaw;
+                validSamples++;
+            }
         }
         delay(2);
     }
-    gyroZOffset = (float)sum / (float)samples;
+    if (validSamples > 0) {
+        gyroZOffset = (float)sum / (float)validSamples;
+    }
     yaw = 0.0f;
+    gyroZ = 0.0f;
     lastUpdateUs = micros();
 }
 
@@ -99,11 +116,15 @@ void IMU::update() {
 
     Wire.beginTransmission(activeAddr);
     Wire.write(0x47); // GYRO_ZOUT_H
-    Wire.endTransmission(false);
+    if (Wire.endTransmission(false) != 0) {
+        return;
+    }
     Wire.requestFrom((uint8_t)activeAddr, (uint8_t)2);
 
     if (Wire.available() >= 2) {
-        int16_t gzRaw = (Wire.read() << 8) | Wire.read();
+        uint8_t hi = (uint8_t)Wire.read();
+        uint8_t lo = (uint8_t)Wire.read();
+        int16_t gzRaw = (int16_t)(((uint16_t)hi << 8) | lo);
         // ±500 dps -> 65.5 LSB per deg/s
         float rawRate = ((float)gzRaw - gyroZOffset) / 65.5f;
 

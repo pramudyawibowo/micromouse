@@ -3,7 +3,7 @@
 
 void Motors::init() {
     __HAL_RCC_GPIOA_CLK_ENABLE();
-    GPIO_InitTypeDef gpio_sleep = {0};
+    GPIO_InitTypeDef gpio_sleep = {};
     gpio_sleep.Pin = GPIO_PIN_15;
     gpio_sleep.Mode = GPIO_MODE_OUTPUT_PP;
     gpio_sleep.Pull = GPIO_PULLDOWN;

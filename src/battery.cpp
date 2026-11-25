@@ -5,6 +5,8 @@ float Battery::lastVoltage = 4.0f;
 
 void Battery::init() {
     pinMode(PIN_BAT_SENSE, INPUT_ANALOG);
+    // Baca tegangan awal agar getPercentage() langsung akurat sebelum getVoltage() dipanggil manual
+    getVoltage();
 }
 
 float Battery::getVoltage() {

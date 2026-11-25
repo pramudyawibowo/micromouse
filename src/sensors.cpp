@@ -16,11 +16,11 @@ void Sensors::init() {
     pinMode(PIN_IR_RIGHT, INPUT_ANALOG);
 
     // Initial warm-up read
-    update();
-    filteredData = rawData;
+    flushFilter();
 }
 
 uint16_t Sensors::readAnalogSmooth(uint8_t pin, uint8_t samples) {
+    if (samples == 0) samples = 1;
     uint32_t sum = 0;
     for (uint8_t i = 0; i < samples; i++) {
         sum += analogRead(pin);
@@ -28,7 +28,17 @@ uint16_t Sensors::readAnalogSmooth(uint8_t pin, uint8_t samples) {
     }
     // Inversi: TCRT5000 pada PCB ini memberi ADC rendah saat dinding dekat.
     // Dibalik agar konvensi seluruh kode konsisten: nilai TINGGI = dinding DEKAT.
-    return 4095 - (uint16_t)(sum / samples);
+    uint16_t avg = (uint16_t)(sum / samples);
+    return (avg >= 4095) ? 0 : (4095 - avg);
+}
+
+void Sensors::flushFilter() {
+    rawData.left        = readAnalogSmooth(PIN_IR_LEFT);
+    rawData.frontLeft   = readAnalogSmooth(PIN_IR_FRONT_L);
+    rawData.frontCenter = readAnalogSmooth(PIN_IR_FRONT_C);
+    rawData.frontRight  = readAnalogSmooth(PIN_IR_FRONT_R);
+    rawData.right       = readAnalogSmooth(PIN_IR_RIGHT);
+    filteredData        = rawData;
 }
 
 void Sensors::update() {
@@ -56,7 +66,7 @@ IRSensorData Sensors::getFiltered() {
 
 bool Sensors::hasWallFront() {
     // Dinding depan terdeteksi jika sensor tengah benar-benar membaca pantulan dinding fisik nyata.
-    // Ambang frontThreshold (650 ADC) berada aman di atas cahaya ambient/lantai (150-450 ADC).
+    // Ambang frontThreshold (>=650 ADC) berada aman di atas cahaya ambient/lantai (150-450 ADC).
     // Sensor serong depan (frontLeft/frontRight) TIDAK dipakai untuk deteksi dinding depan karena
     // sensor serong tersebut selalu membaca pantulan dinding samping saat di dalam lorong.
     return (filteredData.frontCenter > frontThreshold);
@@ -111,7 +121,8 @@ float Sensors::getAngleError() {
 }
 
 void Sensors::calibrateThresholds() {
-    // Collect 50 samples in current cell
+    // Kumpulkan 50 sampel di sel saat ini (misal sel Start (0,0))
+    flushFilter();
     uint32_t sumL = 0, sumR = 0, sumFC = 0;
     for (int i = 0; i < 50; i++) {
         update();
@@ -120,16 +131,32 @@ void Sensors::calibrateThresholds() {
         sumFC += filteredData.frontCenter;
         delay(20);
     }
-    leftNominal = sumL / 50;
-    rightNominal = sumR / 50;
+    uint16_t avgL = (uint16_t)(sumL / 50);
+    uint16_t avgR = (uint16_t)(sumR / 50);
+    uint16_t avgFC = (uint16_t)(sumFC / 50);
 
-    // Validasi: jika pembacaan nominal terlalu rendah, dinding tidak terdeteksi
-    // Kembalikan ke threshold default agar tidak terjadi false positive
-    uint16_t calcSide = (leftNominal + rightNominal) / 4;
-    uint16_t calcFront = (sumFC / 50) / 2;
+    // Update nominal samping hanya jika benar-benar ada dinding fisik di sisi tersebut
+    if (avgL > DEFAULT_WALL_SIDE_THRESHOLD) leftNominal = avgL;
+    if (avgR > DEFAULT_WALL_SIDE_THRESHOLD) rightNominal = avgR;
 
-    sideThreshold = (calcSide >= 80) ? calcSide : DEFAULT_WALL_SIDE_THRESHOLD;
-    frontThreshold = (calcFront >= 80 && calcFront <= DEFAULT_WALL_FRONT_THRESHOLD) ? calcFront : DEFAULT_WALL_FRONT_THRESHOLD;
+    // Threshold samping: jangan pernah turun di bawah DEFAULT_WALL_SIDE_THRESHOLD agar kebal cahaya ruangan
+    if (avgL > DEFAULT_WALL_SIDE_THRESHOLD && avgR > DEFAULT_WALL_SIDE_THRESHOLD) {
+        uint16_t calcSide = (uint16_t)(((uint32_t)avgL + avgR) / 4);
+        sideThreshold = constrain(calcSide, (uint16_t)DEFAULT_WALL_SIDE_THRESHOLD, (uint16_t)1200);
+    } else {
+        sideThreshold = DEFAULT_WALL_SIDE_THRESHOLD;
+    }
+
+    // Threshold depan:
+    // - Jika di depan terbuka (umumnya di sel Start (0,0)), avgFC adalah cahaya ambient -> adaptasi naik jika ruangan sangat terang
+    // - Jika ada dinding fisik di depan saat kalibrasi, ambil setengahnya namun tetap >= DEFAULT_WALL_FRONT_THRESHOLD
+    if (avgFC <= DEFAULT_WALL_FRONT_THRESHOLD) {
+        uint16_t adapted = (uint16_t)(avgFC + 200);
+        frontThreshold = constrain(adapted, (uint16_t)DEFAULT_WALL_FRONT_THRESHOLD, (uint16_t)1000);
+    } else {
+        uint16_t calcFront = avgFC / 2;
+        frontThreshold = constrain(calcFront, (uint16_t)DEFAULT_WALL_FRONT_THRESHOLD, (uint16_t)1200);
+    }
 }
 
 void Sensors::setThresholds(uint16_t frontThresh, uint16_t sideThresh) {
@@ -139,6 +166,7 @@ void Sensors::setThresholds(uint16_t frontThresh, uint16_t sideThresh) {
 
 void Sensors::calibrateAmbient(uint16_t sampleCount) {
     if (sampleCount < 10) sampleCount = 10;
+    flushFilter();
     uint32_t sumL = 0, sumR = 0, sumFC = 0;
     for (uint16_t i = 0; i < sampleCount; i++) {
         update();
@@ -147,16 +175,23 @@ void Sensors::calibrateAmbient(uint16_t sampleCount) {
         sumFC += filteredData.frontCenter;
         delay(6);
     }
-    uint16_t avgL = sumL / sampleCount;
-    uint16_t avgR = sumR / sampleCount;
-    uint16_t avgFC = sumFC / sampleCount;
+    uint16_t avgL = (uint16_t)(sumL / sampleCount);
+    uint16_t avgR = (uint16_t)(sumR / sampleCount);
+    uint16_t avgFC = (uint16_t)(sumFC / sampleCount);
 
     // Hanya update nominal jika robot memang berada di samping dinding (ADC > sideThreshold)
     if (avgL > DEFAULT_WALL_SIDE_THRESHOLD) leftNominal = avgL;
     if (avgR > DEFAULT_WALL_SIDE_THRESHOLD) rightNominal = avgR;
 
     sideThreshold = DEFAULT_WALL_SIDE_THRESHOLD;
-    frontThreshold = DEFAULT_WALL_FRONT_THRESHOLD;
+    // Adaptasi ke atas jika cahaya ambient di sel Start lebih tinggi dari normal,
+    // namun tidak pernah diturunkan di bawah DEFAULT_WALL_FRONT_THRESHOLD (650 ADC)
+    if (avgFC <= DEFAULT_WALL_FRONT_THRESHOLD) {
+        uint16_t adapted = (uint16_t)(avgFC + 200);
+        frontThreshold = constrain(adapted, (uint16_t)DEFAULT_WALL_FRONT_THRESHOLD, (uint16_t)1000);
+    } else {
+        frontThreshold = DEFAULT_WALL_FRONT_THRESHOLD;
+    }
 }
 
 uint16_t Sensors::getSideThreshold() { return sideThreshold; }
