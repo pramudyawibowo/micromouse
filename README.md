@@ -29,14 +29,14 @@ Firmware robot **Micromouse Otonom (Grid 4×4 / 6×6 / hingga 16×16)** berperfo
 
 ## 🚀 Fitur Utama
 
-- **Dual-Mode Navigation Engine (Strict Speed Floor ≥ 150 PWM)**:
-  - **Mode Scan (Eksplorasi Gesit & Stabil)**: Pemetaan labirin menggunakan **State-Space Turn-Aware Floodfill** dengan laju lincah (`175 PWM` maju, `≥ 170 PWM` pivot turn), koreksi garis tengah lorong (*cascaded wall centering + gyro heading lock*), meluncur mulus di koridor lurus, dan belokan pivot berakurasi $\pm 2.5^\circ$.
-  - **Mode Fast Run (Balapan Jalur Tercepat)**: Eksekusi otomatis lintasan optimal dari memori Flash dengan kompresi sprint multi-sel lurus (3 pilihan *Speed Tier*: `180` / `220` / `250 PWM`) dan belokan pivot 90° presisi untuk keamanan maksimal terhadap tiang/pasak labirin. Primitif kurva slalom 90°/45° dan sprint diagonal juga tersedia di [`src/navigator.cpp`](src/navigator.cpp).
+- **Dual-Mode Navigation Engine (Lantai PWM Tunable + Anti-Stiction Kick-Start)**:
+  - **Mode Scan (Eksplorasi Smooth & Tenang)**: Pemetaan labirin menggunakan **State-Space Turn-Aware Floodfill** tepi-ke-tepi dengan laju tenang & stabil (`115 PWM` maju, `120 PWM` slalom 90° & pivot buntu, lantai `MOTOR_MIN_PWM = 80 PWM` + pulsa start anti-stiction singkat `145 PWM / 20 ms`), koreksi garis tengah lorong (*cascaded wall centering + gyro heading lock*), meluncur mulus tanpa berhenti sel-per-sel, dan akurasi sudut $\pm 2.5^\circ$.
+  - **Mode Fast Run (Balapan Jalur Tercepat)**: Eksekusi otomatis lintasan optimal dari memori Flash dengan kompresi sprint multi-sel lurus + **Slalom Mengular 45°/90°/180°** (3 pilihan *Speed Tier*: `180` / `220` / `250 PWM`), lalu otomatis kembali ke Start `(0,0)` dengan kecepatan standar (`115 PWM`).
 - **Ukuran Grid Labirin Dapat Disesuaikan**: Dikonfigurasi langsung di [`include/config.h`](include/config.h) — default saat ini **`6×6`** (goal di pusat `(2,2)–(3,3)`) untuk arena uji coba sedang, dengan preset siap pakai untuk **`4×4`** hingga standar kompetisi resmi **`16×16`** (goal `(7,7)–(8,8)`).
 - **Penyimpanan Permanen di Flash STM32 + Checksum**: Peta labirin otomatis disimpan ke Flash Sector 7 (`0x08060000` pada F411) atau Sector 5 (`0x08020000` pada F401) lengkap dengan *magic number* berdimensi grid dan **checksum FNV-1a 32-bit**. Data tidak hilang saat baterai dicabut.
 - **Sensor Fusion Cerdas**: Sinergi MPU6050 Gyro Z (kecepatan sudut & heading tetap terintegrasi selama fase pengereman) dan Wheel Encoders kuadratur (atau mode *encoderless* otomatis terkompensasi voltase baterai).
 - **OLED Dashboard Modular & Bebas Dilepas (SSD1306 128×64)**: Program dirancang **100% aman dan lancar dijalankan tanpa layar OLED**. Layar bersifat opsional dan dapat dicolok sewaktu-waktu (*auto-detect hot-plug*). Saat layar tidak dipasang, pemilihan mode dipandu secara akustik oleh **nada Buzzer (bip 1× s.d. 5×)**.
-- **Belokan Pivot Murni di Tempat (*Zero Reverse Motion*)**: Robot berhenti presisi di jarak aman dinding depan (`WALL_FRONT_STOP_ADC = 700`) lalu berputar simetris murni di atas sumbu roda (`±PWM ≥ 150`) tanpa mundur, sehingga roda belakang dan ekor bodi 100% aman dari benturan dinding.
+- **Belokan Pivot Murni di Tempat (*Zero Reverse Motion*)**: Robot berhenti presisi di jarak aman dinding depan (`WALL_FRONT_STOP_ADC = 700`) lalu berputar simetris murni di atas sumbu roda (`≥ MOTOR_MIN_TURN_PWM`) tanpa mundur, sehingga roda belakang dan ekor bodi 100% aman dari benturan dinding.
 - **Monitor Daya Baterai 1S**: Deteksi voltase baterai terintegrasi dengan proteksi *Critical Under-Voltage Cutoff* (`< 3.50V`) dan peringatan baterai rendah (`< 3.60V`).
 
 ---
@@ -154,18 +154,17 @@ Program dirancang secara modular dan berorientasi objek dalam C++:
            ▼
 ┌──────────────────────────────────────────┐
 │  MODE 3: SCAN MAZE (EKSPLORASI)          │
-│  - Kecepatan maju 175 PWM (gesit)        │
-│  - Meluncur mulus di lorong lurus        │
+│  - Kecepatan maju 115 PWM (tenang)       │
+│  - Meluncur mulus tepi-ke-tepi (R=45mm)  │
 │  - State-Space Turn-Aware Floodfill      │
 │  - Sensor Reality Guard anti-tabrak      │
-│  - Belok pivot 90°/180° murni di tempat  │
+│  - Belok slalom 90° & pivot buntu 180°   │
 └──────────────────────────────────────────┘
            │
            ▼ (Goal tercapai — misal (2,2)–(3,3) pada 6×6)
 ┌──────────────────────────────────────────┐
 │  FASE 1 SELESAI: GOAL REACHED!           │
-│  - Dinding sel Goal dipetakan & disimpan │
-│    checkpoint ke Flash (Magic + CRC)     │
+│  - Langsung lanjut mulus tanpa berhenti  │
 │  - Target beralih ke TARGET_EXPLORE      │
 └──────────────────────────────────────────┘
            │
@@ -176,27 +175,25 @@ Program dirancang secara modular dan berorientasi objek dalam C++:
 │    belum terjamah (!visited) terdekat    │
 │  - Memetakan 100% sel terjangkau agar    │
 │    Fast Run menemukan jalur paling cepat │
-│  - Selesai 100% -> Simpan Flash penuh!   │
 └──────────────────────────────────────────┘
            │
            ▼ (Kembali ke Start)
 ┌──────────────────────────────────────────┐
 │  AUTO RETURN TO START (0,0)              │
 │  - Prioritas sel yang sudah dijelajahi   │
-│  - Kecepatan 175 PWM maju / ≥170 belok   │
+│  - Kecepatan 115 PWM maju / 120 belok    │
 │  - Tiba di (0,0) -> Putar ke UTARA!      │
 │  - Simpan peta final -> Siap MODE 4!     │
 └──────────────────────────────────────────┘
            │
            ▼ (Robot siap di kotak Start, tekan SW4)
 ┌──────────────────────────────────────────┐
-│  MODE 4: FAST RUN (BALAPAN)              │
+│  MODE 4: FAST RUN (BALAPAN SLALOM)       │
 │  - Ekstraksi Jalur Tercepat Optimal      │
-│  - Kompresi koridor lurus -> SPRINT N×   │
-│  - Belokan 90° -> Pivot Presisi          │
+│  - Kompresi lurus + Slalom 45°/90°/180°  │
 │    (180 / 220 / 250 PWM sesuai Tier)     │
 │  - Tiba di Finish -> Stopwatch + Auto    │
-│    Return kembali ke (0,0) dengan aman   │
+│    Return standar (115 PWM) ke (0,0)     │
 └──────────────────────────────────────────┘
 ```
 
@@ -205,10 +202,10 @@ Program dirancang secara modular dan berorientasi objek dalam C++:
 | Parameter | Mode 3: Scan Maze (Eksplorasi) | Mode 4: Fast Run (Balapan) |
 | :--- | :--- | :--- |
 | **Tujuan Utama** | Pemetaan dinding 100% akurat tanpa crash | Waktu tempuh tercepat mencapai pusat labirin |
-| **Kecepatan Maju** | `175.0` PWM (`SCAN_SPEED_FORWARD`) | `180` / `220` / `250` PWM (Tier 1 / Tier 2 / Tier 3) |
-| **Tipe Belokan** | **Pivot murni di tempat 90° / 180°** | **Pivot 90° presisi** (primitif slalom/diagonal tersedia di `navigator.cpp`) |
-| **Kecepatan Belok** | `160.0` PWM (floor `170.0` PWM di `turn90`, toleransi $\pm 2.5^\circ$) | `160` / `170` / `195` PWM (sesuai Tier) |
-| **Lantai Daya Motor** | **Strict Floor ≥ 150 PWM** (anti-stiction N20) | **Strict Floor ≥ 150 PWM** |
+| **Kecepatan Maju** | `115.0` PWM (`SCAN_SPEED_FORWARD`) | `180` / `220` / `250` PWM (Tier 1 / Tier 2 / Tier 3) |
+| **Tipe Belokan** | **Slalom halus 90° (`R = 45 mm`) & pivot 180° di jalan buntu** | **Slalom mengular 45°/90°/180° & diagonal** (`ENABLE_SLALOM_FAST_RUN`) |
+| **Kecepatan Belok** | `120.0` PWM (`SCAN_SPEED_TURN`, floor `105 PWM`, toleransi $\pm 2.5^\circ$) | `160` / `170` / `195` PWM (sesuai Tier) |
+| **Lantai Daya Motor** | **`MOTOR_MIN_PWM = 80 PWM`** (+ kick-start diam `145 PWM / 20 ms`) | **`MOTOR_MIN_PWM = 80 PWM`** (tunable di `config.h`) |
 | **Jarak Henti Depan** | `WALL_FRONT_STOP_ADC = 700`, darurat `950` | Kompresi jarak lurus `N × 180 mm` + rem darurat `950` |
 | **Gerakan Mundur** | **Tidak ada** (pure in-place pivot, ekor aman) | **Tidak ada** |
 
@@ -217,7 +214,7 @@ Program dirancang secara modular dan berorientasi objek dalam C++:
 ## 🐍 Kinematika Navigasi Diagonal & Pelurusan Otomatis
 
 ### 1. Primitif Gerak Diagonal & Slalom (`src/navigator.cpp`)
-Untuk pengembangan lanjutan, [`src/navigator.cpp`](src/navigator.cpp) menyediakan primitif gerak kurva halus `smoothCurveTurn()` (90°), `smoothCurveTurn45()` (45° masuk/keluar diagonal), dan `sprintDiagonal()` (jarak hipotenusa $\sqrt{180^2 + 180^2} = 254.56\text{ mm}$ per langkah dengan *Optical Post Balancing* dari sensor serong 45° `IR_FRONT_L` dan `IR_FRONT_R`). Pada konfigurasi Fast Run default saat ini, `Maze::generateFastestPath()` menghasilkan jalur **ortogonal murni** (sprint multi-sel + pivot 90° presisi) untuk menghindari benturan terhadap pasak/tiang labirin pada kecepatan tinggi.
+[`src/navigator.cpp`](src/navigator.cpp) menyediakan primitif gerak kurva halus `smoothCurveArc()` (`45°` / `90°` / `180°`), `smoothCurveTurn()` (90°), `smoothCurveTurn45()` (45° masuk/keluar diagonal), dan `sprintDiagonalDistance()` (jarak diagonal eksak $\sqrt{180^2 + 180^2} = 254.56\text{ mm}$ per langkah dengan *Optical Post Balancing* dari sensor serong 45° `IR_FRONT_L` dan `IR_FRONT_R`). Mode 4 menggunakan `Maze::generateSlalomPath()` saat `ENABLE_SLALOM_FAST_RUN == true`, atau `Maze::generateFastestPath()` (ortogonal murni) saat `false`.
 
 ### 2. Pelurusan Otomatis Tanpa IMU (`Navigator::autoAlignWithWalls`)
 Robot juga dilengkapi primitif **Trigonometric Wall Auto-Alignment** yang memanfaatkan selisih pembacaan sensor serong depan (`IR_FRONT_L`, `IR_FRONT_R`) dibandingkan sensor samping (`IR_LEFT`, `IR_RIGHT`):
@@ -237,7 +234,7 @@ Sistem navigasi menggunakan arsitektur **Cascaded Dual-Loop PD Controller**:
                  │          CASCADED DUAL-LOOP PD CONTROLLER              │
                  ├────────────────────────────────────────────────────────┤
                  │                                                        │
-Target Jarak ───►│ [LOOP 1: TRANSLASI JARAK] ──────► PWM Base (≥ 150)     │
+Target Jarak ───►│ [LOOP 1: TRANSLASI JARAK] ──────► PWM Base (≥ MIN_PWM) │
 (1 Sel / Sprint) │  • Encoder magnetik / waktu terkompensasi voltase      │
                  │  • Front-wall center lock (700 ADC) & emergency (950)  │
                  │                                                        │
@@ -247,8 +244,8 @@ Sensor Dinding ─►│ [LOOP 2: WALL OFFSET + GYRO PD] ► PWM Steering       
                  │  • Active Proximity Shield (ADC > 1200)                │
                  └───────────────────────────┬────────────────────────────┘
                                              ▼
-                         Motor Kiri  = constrain(PWM Base + Steer, 150, 255)
-                         Motor Kanan = constrain(PWM Base - Steer, 150, 255)
+                     Motor Kiri  = constrain(PWM Base + Steer, 80, 255)
+                     Motor Kanan = constrain(PWM Base - Steer, 80, 255)
 ```
 
 1. **Mengapa Belokan Menggunakan MPU6050?**
@@ -258,7 +255,7 @@ Sensor Dinding ─►│ [LOOP 2: WALL OFFSET + GYRO PD] ► PWM Steering       
 3. **Dukungan Motor N20 Tanpa Encoder (*Encoderless Auto-Detect*)**:
    Diatur lewat `ENCODER_HARDWARE_CONFIG` di [`include/config.h`](include/config.h):
    - **Auto-Detection**: Setelah motor maju `> 120 ms`, sistem mengecek apakah ada pulsa interrupt encoder. Jika tidak ada, sistem otomatis beralih ke mode *Encoderless*.
-   - **Estimasi Waktu Terkompensasi Voltase**: Mengompensasi `TIME_PER_CELL_NOMINAL_MS = 900 ms` terhadap voltase baterai aktual di pin `PA4`.
+   - **Estimasi Waktu Terkompensasi Voltase**: Mengompensasi `TIME_PER_CELL_NOMINAL_MS = 1350 ms` terhadap voltase baterai aktual di pin `PA4`.
    - **Post Peaking & Front Wall Lock**: Deteksi *falling-edge* sensor samping ($\Delta\text{ADC} < -600$) menyelaraskan offset jarak longitudinal secara persisten, dan sensor depan (`WALL_FRONT_STOP_ADC = 700`) mengunci posisi henti di depan dinding.
 
 ---
@@ -323,7 +320,7 @@ Untuk mempertahankan peta labirin setelah daya dimatikan:
   2. `uint8_t packed[MAZE_WIDTH][MAZE_HEIGHT]` — bit 0..3 menyimpan bitmask dinding (`N/E/S/W`) dan bit 4 (`0x10`) menyimpan flag `visited` per sel (ditulis aman per 32-bit word).
   3. `uint32_t checksum` — **FNV-1a 32-bit checksum** atas `magicNumber` + seluruh matriks sel terpaket.
 - **Prosedur**:
-  - Saat robot mencapai Goal dan saat selesai kembali ke Start `(0,0)`, [`Maze::saveToFlash()`](src/maze.cpp) membersihkan flag error Flash, menghapus sektor, dan menuliskan magic + peta dinding + checksum.
+  - Saat robot selesai kembali ke Start `(0,0)`, [`Maze::saveToFlash()`](src/maze.cpp) membersihkan flag error Flash, menghapus sektor, dan menuliskan magic + peta dinding + checksum.
   - Saat booting, [`Maze::loadFromFlash()`](src/maze.cpp) memverifikasi magic dan checksum sebelum memuat peta ke RAM.
 
 ---
@@ -427,14 +424,14 @@ Sebelum memulai perlombaan, lakukan kalibrasi di dalam sel Start `(0,0)`:
 
 5. **Multi-Tier Fast Run Speed Presets**:
    - Pilih preset kecepatan Mode 4 secara instan menggunakan tombol **`SW2`** (atau perintah Serial `tier` / `tier1..3`):
-     - **Tier 1 (Safe)**: `180 PWM` sprint, `160 PWM` (min `170 PWM`) belok.
+     - **Tier 1 (Safe)**: `180 PWM` sprint, `160 PWM` belok.
      - **Tier 2 (Aggressive — Default)**: `220 PWM` sprint, `170 PWM` belok.
      - **Tier 3 (Insane Attack)**: `250 PWM` sprint, `195 PWM` belok.
 
 6. **State-Space Turn-Aware Floodfill (Prioritas Koridor Lurus Panjang)**:
    - Solver menghitung biaya optimal pada ruang state `(x, y, heading)` dengan penalti `TURN_PENALTY_COST = 15` (belok 90°) dan `30` (putar balik 180°).
    - Dijamin bebas osilasi/loop secara matematis, memprioritaskan koridor lurus panjang, dan memprioritaskan sel yang sudah dijelajahi (*visited*) saat pulang ke `(0,0)`.
-   - **Fast Run Pesimis (*Visited-Only*)**: `Maze::generateFastestPath()` menjalankan Floodfill dengan `visitedOnly = true` sehingga jalur balap Fast Run **100% hanya melewati sel yang benar-benar sudah di-scan** dan tidak pernah menerabas sel belum terpetakan yang mungkin berdinding.
+   - **Fast Run Pesimis (*Visited-Only*)**: `Maze::generateFastestPath()` dan `Maze::generateSlalomPath()` menjalankan Floodfill dengan `visitedOnly = true` sehingga jalur balap Fast Run **100% hanya melewati sel yang benar-benar sudah di-scan** dan tidak pernah menerabas sel belum terpetakan yang mungkin berdinding.
 
 7. **Stopwatch Lap Timer & OLED Dynamic Mini-Map**:
    - Pengukuran waktu tempuh presisi milidetik sejak *GO* hingga garis finish.

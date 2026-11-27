@@ -56,7 +56,7 @@ class MicromouseSimulatorApp {
         this.running = false;
         this.paused = false;
         this.stepOnceRequested = false;
-        this.simSpeed = 1.5;
+        this.simSpeed = 1.0;
 
         // LED states
         this.leds = { led1: true, led2: true, board: false };

@@ -153,8 +153,8 @@
 #define ENCODER_HARDWARE_CONFIG  ENCODER_MODE_AUTO
 
 // Estimasi Waktu Tempuh 1 Sel (180mm) untuk Motor N20 Tanpa Encoder (milidetik)
-// Disesuaikan agar pergerakan sel gesit dan lincah (~200mm/s @ 175 PWM)
-#define TIME_PER_CELL_NOMINAL_MS 900
+// Disesuaikan agar pergerakan sel saat Scan/Return tenang, stabil & presisi (~133 mm/s @ 115 PWM)
+#define TIME_PER_CELL_NOMINAL_MS 1350
 
 // Flash Memory Persistence (Sector 5 on F401 256KB @ 0x08020000; Sector 7 on F411 512KB @ 0x08060000)
 #if defined(STM32F401xC)
@@ -178,20 +178,27 @@
 #define WALL_FRONT_TOO_CLOSE_ADC       950    // Batas jika terlalu mepet (pengaman darurat rem)
 #define WALL_FRONT_TOO_FAR_ADC         450    // Batas jika berhenti terlalu jauh dari dinding depan
 
-// --- MOTION SPEEDS & TUNING CONSTANTS (STRICT FLOOR: TIDAK PERNAH < 150 PWM) ---
-// Mode 3: Scan / Exploration Mode
-#define SCAN_SPEED_FORWARD     175.0f  // PWM kecepatan maju saat scan (gesit, lincah & bertenaga)
-#define SCAN_SPEED_TURN        160.0f  // PWM belok pivot 90/180 derajat di tempat (dinaikkan min 170 PWM di turn90)
+// --- MOTION SPEEDS & TUNING CONSTANTS (TUNABLE DI SATU TEMPAT) ---
+// Batas lantai PWM penggerak motor N20 (tidak lagi dikunci keras di 150 PWM agar Mode Scan benar-benar bisa pelan)
+#define MOTOR_MIN_PWM               80.0f   // Lantai PWM minimal saat melaju & koreksi kemudi (kemudi simetris tanpa lonjakan)
+#define MOTOR_MIN_TURN_PWM          105.0f  // Lantai PWM minimal saat belok slalom/pivot scan
+#define MOTOR_KICKSTART_PWM         145.0f  // Pulsa singkat pelepas stiction saat berangkat dari kondisi diam penuh
+#define MOTOR_KICKSTART_MS          20      // Durasi pulsa start diam (ms, set 0 jika ingin dinonaktifkan)
 
-// Mode 4: Fast Run Mode (Fokus: Jalur Tercepat, High Speed Sprint & Pivot Presisi)
+// Mode 3: Scan / Exploration Mode (kecepatan tenang, halus & akurat untuk pembacaan sensor IR)
+// Tips tuning: turunkan ke 95-105 jika N20 RPM tinggi (600-1000 RPM); naikkan ke 125-135 jika motor terasa berat
+#define SCAN_SPEED_FORWARD          115.0f  // PWM kecepatan maju saat scan (~45% duty, tenang & stabil)
+#define SCAN_SPEED_TURN             120.0f  // PWM belok slalom/pivot saat scan (halus tanpa overshoot)
+
+// Mode 4: Fast Run Mode (Fokus: Jalur Tercepat, High Speed Sprint & Slalom Mengular)
 #define FAST_RUN_SPRINT_SPEED       240.0f  // PWM sprint kecepatan tinggi pada lintasan lurus multi-sel
 #define FAST_RUN_CURVE_SPEED        185.0f  // PWM belokan kurva / pivot cepat 90 derajat
 #define FAST_RUN_DIAG_SPRINT_SPEED  245.0f  // PWM sprint kecepatan tinggi pada lintasan diagonal 45 derajat
 #define FAST_RUN_DIAG_CURVE_SPEED   175.0f  // PWM belokan kurva halus 45 derajat (masuk/keluar diagonal)
 
-// Return-to-Start Speed (Kecepatan saat kembali dari Finish ke Start (0,0))
-#define RETURN_SPEED_FORWARD        175.0f  // PWM kecepatan maju saat kembali ke Start
-#define RETURN_SPEED_TURN           160.0f  // PWM kecepatan belok saat kembali ke Start
+// Return-to-Start Speed (Kecepatan standar tenang saat kembali dari Finish ke Start (0,0))
+#define RETURN_SPEED_FORWARD        115.0f  // PWM kecepatan maju standar saat kembali ke Start
+#define RETURN_SPEED_TURN           120.0f  // PWM kecepatan belok standar saat kembali ke Start
 
 // ==============================================================================
 // CASCADED PID / PD CONTROLLER GAINS (ANTI-WOBBLE & ROTATIONAL DAMPING)
@@ -224,7 +231,7 @@
 #define SPEED_TIER_AGGRESSIVE       2       // Tier 2: Agresif Cepat (220 PWM sprint, 170 PWM belok) - Default
 #define SPEED_TIER_INSANE           3       // Tier 3: Maksimum Serang (250 PWM sprint, 195 PWM belok)
 
-// Kecepatan Tier 1 (Safe - Semua Kecepatan >= 150 PWM)
+// Kecepatan Tier 1 (Safe)
 #define TIER1_SPRINT_SPEED          180.0f
 #define TIER1_CURVE_SPEED           160.0f
 #define TIER1_DIAG_SPRINT_SPEED     185.0f

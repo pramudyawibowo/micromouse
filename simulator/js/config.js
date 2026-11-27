@@ -91,14 +91,14 @@ export const THRESHOLDS = Object.freeze({
     batteryCriticalV: 3.50,
     batteryLowV: 3.60,
     stallTimeoutMs: 1200,
-    timePerCellNominalMs: 900,
+    timePerCellNominalMs: 1350,
 });
 
 export const SPEEDS = Object.freeze({
-    scanForward: 175,
-    scanTurn: 160,
-    returnForward: 175,
-    returnTurn: 160,
+    scanForward: 115,
+    scanTurn: 120,
+    returnForward: 115,
+    returnTurn: 120,
     tiers: {
         [SPEED_TIER.SAFE]: {
             name: 'SAFE',
@@ -131,12 +131,12 @@ export const SPEEDS = Object.freeze({
             degPerSec: 340,
         },
     },
-    scanMmPerSec: 225,
-    scanSlalomMmPerSec: 190,
-    scanDegPerSec: 215,
-    returnMmPerSec: 225,
-    returnSlalomMmPerSec: 190,
-    returnDegPerSec: 215,
+    scanMmPerSec: 135,
+    scanSlalomMmPerSec: 115,
+    scanDegPerSec: 135,
+    returnMmPerSec: 135,
+    returnSlalomMmPerSec: 115,
+    returnDegPerSec: 135,
 });
 
 export const FLOODFILL = Object.freeze({
