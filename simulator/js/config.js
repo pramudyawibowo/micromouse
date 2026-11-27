@@ -80,6 +80,7 @@ export const ROBOT_SPEC = Object.freeze({
     curveTurnRadiusMm: 90.0,
     scanSlalomRadiusMm: 45.0,
     diagCurveRadiusMm: 100.0,
+    enableScanSlalom: false, // Sinkron 1:1 dengan ENABLE_SCAN_SLALOM di include/config.h
 });
 
 export const THRESHOLDS = Object.freeze({

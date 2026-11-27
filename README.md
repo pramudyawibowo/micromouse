@@ -30,7 +30,7 @@ Firmware robot **Micromouse Otonom (Grid 4×4 / 6×6 / hingga 16×16)** berperfo
 ## 🚀 Fitur Utama
 
 - **Dual-Mode Navigation Engine (Lantai PWM Tunable + Anti-Stiction Kick-Start)**:
-  - **Mode Scan (Eksplorasi Smooth & Tenang)**: Pemetaan labirin menggunakan **State-Space Turn-Aware Floodfill** tepi-ke-tepi dengan laju tenang & stabil (`115 PWM` maju, `120 PWM` slalom 90° & pivot buntu, lantai `MOTOR_MIN_PWM = 80 PWM` + pulsa start anti-stiction singkat `145 PWM / 20 ms`), koreksi garis tengah lorong (*cascaded wall centering + gyro heading lock*), meluncur mulus tanpa berhenti sel-per-sel, dan akurasi sudut $\pm 2.5^\circ$.
+  - **Mode Scan (Eksplorasi Smooth & Tenang)**: Pemetaan labirin menggunakan **State-Space Turn-Aware Floodfill** tepi-ke-tepi dengan laju tenang & stabil (`115 PWM` maju kontinu tanpa berhenti per sel di lorong lurus, `120 PWM` pivot presisi 90°/180° di pusat sel, lantai `MOTOR_MIN_PWM = 80 PWM` + pulsa start anti-stiction singkat `145 PWM / 20 ms`), koreksi garis tengah lorong (*cascaded wall centering + gyro heading lock*), meluncur mulus tanpa berhenti sel-per-sel, dan akurasi sudut $\pm 2.5^\circ$.
   - **Mode Fast Run (Balapan Jalur Tercepat)**: Eksekusi otomatis lintasan optimal dari memori Flash dengan kompresi sprint multi-sel lurus + **Slalom Mengular 45°/90°/180°** (3 pilihan *Speed Tier*: `180` / `220` / `250 PWM`), lalu otomatis kembali ke Start `(0,0)` dengan kecepatan standar (`115 PWM`).
 - **Ukuran Grid Labirin Dapat Disesuaikan**: Dikonfigurasi langsung di [`include/config.h`](include/config.h) — default saat ini **`6×6`** (goal di pusat `(2,2)–(3,3)`) untuk arena uji coba sedang, dengan preset siap pakai untuk **`4×4`** hingga standar kompetisi resmi **`16×16`** (goal `(7,7)–(8,8)`).
 - **Penyimpanan Permanen di Flash STM32 + Checksum**: Peta labirin otomatis disimpan ke Flash Sector 7 (`0x08060000` pada F411) atau Sector 5 (`0x08020000` pada F401) lengkap dengan *magic number* berdimensi grid dan **checksum FNV-1a 32-bit**. Data tidak hilang saat baterai dicabut.
@@ -155,10 +155,10 @@ Program dirancang secara modular dan berorientasi objek dalam C++:
 ┌──────────────────────────────────────────┐
 │  MODE 3: SCAN MAZE (EKSPLORASI)          │
 │  - Kecepatan maju 115 PWM (tenang)       │
-│  - Meluncur mulus tepi-ke-tepi (R=45mm)  │
+│  - Lurus kontinu tanpa berhenti per sel  │
 │  - State-Space Turn-Aware Floodfill      │
 │  - Sensor Reality Guard anti-tabrak      │
-│  - Belok slalom 90° & pivot buntu 180°   │
+│  - Belok pivot presisi 90°/180° di pusat │
 └──────────────────────────────────────────┘
            │
            ▼ (Goal tercapai — misal (2,2)–(3,3) pada 6×6)
@@ -203,7 +203,7 @@ Program dirancang secara modular dan berorientasi objek dalam C++:
 | :--- | :--- | :--- |
 | **Tujuan Utama** | Pemetaan dinding 100% akurat tanpa crash | Waktu tempuh tercepat mencapai pusat labirin |
 | **Kecepatan Maju** | `115.0` PWM (`SCAN_SPEED_FORWARD`) | `180` / `220` / `250` PWM (Tier 1 / Tier 2 / Tier 3) |
-| **Tipe Belokan** | **Slalom halus 90° (`R = 45 mm`) & pivot 180° di jalan buntu** | **Slalom mengular 45°/90°/180° & diagonal** (`ENABLE_SLALOM_FAST_RUN`) |
+| **Tipe Belokan** | **Pivot presisi 90°/180° di pusat sel** (lurus kontinu tanpa henti per sel; `ENABLE_SCAN_SLALOM = false`) | **Slalom mengular 45°/90°/180° & diagonal** (`ENABLE_SLALOM_FAST_RUN`) |
 | **Kecepatan Belok** | `120.0` PWM (`SCAN_SPEED_TURN`, floor `105 PWM`, toleransi $\pm 2.5^\circ$) | `160` / `170` / `195` PWM (sesuai Tier) |
 | **Lantai Daya Motor** | **`MOTOR_MIN_PWM = 80 PWM`** (+ kick-start diam `145 PWM / 20 ms`) | **`MOTOR_MIN_PWM = 80 PWM`** (tunable di `config.h`) |
 | **Jarak Henti Depan** | `WALL_FRONT_STOP_ADC = 700`, darurat `950` | Kompresi jarak lurus `N × 180 mm` + rem darurat `950` |

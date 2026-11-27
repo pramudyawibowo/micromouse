@@ -93,11 +93,12 @@
 #define CELL_SIZE_MM           180.00f // Standar ukuran sel labirin IEEE Micromouse (180mm x 180mm)
 #define CELL_DIAGONAL_MM       254.56f // Jarak diagonal antar pusat sel (180mm * sqrt(2) = 254.56mm)
 #define CURVE_TURN_RADIUS_MM    90.00f // Radius belokan mengular (slalom curve) Fast Run 90°/180° (90mm)
-#define SCAN_SLALOM_RADIUS_MM   45.00f // Radius busur slalom halus 90° saat Scan/Explore/Return (45mm)
+#define SCAN_SLALOM_RADIUS_MM   45.00f // Jarak intip sensor tepi sel (45mm) / radius slalom scan bila diaktifkan
 #define DIAG_CURVE_RADIUS_MM   100.00f // Radius busur kurva 45° masuk/keluar jalur diagonal (100mm)
 
 // Mode Gerak Kontinu (Sinkron 1:1 dengan Web Simulator)
-#define ENABLE_SMOOTH_SCAN      true   // true: Scan/Explore/Return/WallFollower meluncur smooth tepi-ke-tepi tanpa berhenti sel-per-sel
+#define ENABLE_SMOOTH_SCAN      true   // true: Scan/Explore/Return/WallFollower meluncur kontinu di jalan lurus tanpa berhenti per sel
+#define ENABLE_SCAN_SLALOM      false  // false: Belok 90° saat Scan memakai pivot presisi di tengah sel (tanpa slalom); true: busur slalom 45mm
 #define ENABLE_SLALOM_FAST_RUN  true   // true: Mode 4 Fast Run memakai Slalom Mengular (90°/180° & Diagonal 45°)
 
 // ==============================================================================
@@ -181,14 +182,14 @@
 // --- MOTION SPEEDS & TUNING CONSTANTS (TUNABLE DI SATU TEMPAT) ---
 // Batas lantai PWM penggerak motor N20 (tidak lagi dikunci keras di 150 PWM agar Mode Scan benar-benar bisa pelan)
 #define MOTOR_MIN_PWM               80.0f   // Lantai PWM minimal saat melaju & koreksi kemudi (kemudi simetris tanpa lonjakan)
-#define MOTOR_MIN_TURN_PWM          105.0f  // Lantai PWM minimal saat belok slalom/pivot scan
+#define MOTOR_MIN_TURN_PWM          105.0f  // Lantai PWM minimal saat belok pivot/slalom scan
 #define MOTOR_KICKSTART_PWM         145.0f  // Pulsa singkat pelepas stiction saat berangkat dari kondisi diam penuh
 #define MOTOR_KICKSTART_MS          20      // Durasi pulsa start diam (ms, set 0 jika ingin dinonaktifkan)
 
 // Mode 3: Scan / Exploration Mode (kecepatan tenang, halus & akurat untuk pembacaan sensor IR)
 // Tips tuning: turunkan ke 95-105 jika N20 RPM tinggi (600-1000 RPM); naikkan ke 125-135 jika motor terasa berat
 #define SCAN_SPEED_FORWARD          115.0f  // PWM kecepatan maju saat scan (~45% duty, tenang & stabil)
-#define SCAN_SPEED_TURN             120.0f  // PWM belok slalom/pivot saat scan (halus tanpa overshoot)
+#define SCAN_SPEED_TURN             120.0f  // PWM belok pivot 90°/180° saat scan (presisi tanpa overshoot)
 
 // Mode 4: Fast Run Mode (Fokus: Jalur Tercepat, High Speed Sprint & Slalom Mengular)
 #define FAST_RUN_SPRINT_SPEED       240.0f  // PWM sprint kecepatan tinggi pada lintasan lurus multi-sel

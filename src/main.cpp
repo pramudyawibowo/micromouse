@@ -338,15 +338,29 @@ void runWallFollower() {
     bool right = Sensors::hasWallRight();
 
     if (!left) {
+#if ENABLE_SCAN_SLALOM
         if (!Navigator::smoothCurveArc(true, 90.0f, R, SCAN_SPEED_TURN, false)) { abortRunWithAlert(); return; }
         if (!Navigator::sprintDistance(R, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+#else
+        if (!Navigator::sprintDistance(H - R, SCAN_SPEED_FORWARD, true)) { abortRunWithAlert(); return; }
+        scanAtCellBoundary = false;
+        if (!Navigator::turn90(true, SCAN_SPEED_TURN)) { abortRunWithAlert(); return; }
+        if (!Navigator::sprintDistance(H, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+#endif
         scanAtCellBoundary = true;
     } else if (!front) {
         if (!Navigator::sprintDistance(CELL_SIZE_MM - R, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
         scanAtCellBoundary = true;
     } else if (!right) {
+#if ENABLE_SCAN_SLALOM
         if (!Navigator::smoothCurveArc(false, 90.0f, R, SCAN_SPEED_TURN, false)) { abortRunWithAlert(); return; }
         if (!Navigator::sprintDistance(R, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+#else
+        if (!Navigator::sprintDistance(H - R, SCAN_SPEED_FORWARD, true)) { abortRunWithAlert(); return; }
+        scanAtCellBoundary = false;
+        if (!Navigator::turn90(false, SCAN_SPEED_TURN)) { abortRunWithAlert(); return; }
+        if (!Navigator::sprintDistance(H, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+#endif
         scanAtCellBoundary = true;
     } else {
         // Jalan buntu 3 dinding: deselerasi halus ke tengah sel -> putar 180° -> meluncur keluar
@@ -406,6 +420,7 @@ static bool executeSmoothBoundaryMotion(Action next, float fwdSpeed, float turnS
         case ACTION_TURN_LEFT:
         case ACTION_TURN_RIGHT: {
             bool isLeft = (next == ACTION_TURN_LEFT);
+#if ENABLE_SCAN_SLALOM
             DBG_PRINTLN(isLeft ? F("SLALOM LEFT 90 (SMOOTH)") : F("SLALOM RIGHT 90 (SMOOTH)"));
             if (!Navigator::smoothCurveArc(isLeft, 90.0f, R, turnSpeed, false)) {
                 return false;
@@ -425,6 +440,30 @@ static bool executeSmoothBoundaryMotion(Action next, float fwdSpeed, float turnS
             Maze::applyAction(ACTION_FORWARD);
             scanAtCellBoundary = true;
             return true;
+#else
+            // Mode Scan Presisi (tanpa slalom): deselerasi halus ke pusat sel -> pivot 90° presisi -> meluncur keluar 90mm
+            DBG_PRINTLN(isLeft ? F("PRECISION PIVOT LEFT 90") : F("PRECISION PIVOT RIGHT 90"));
+            if (!Navigator::sprintDistance(H - R, fwdSpeed, true)) {
+                return false;
+            }
+            scanAtCellBoundary = false;
+            if (!Navigator::turn90(isLeft, turnSpeed)) {
+                return false;
+            }
+            Maze::applyAction(next);
+            Sensors::flushFilter();
+            if (Sensors::hasWallFront()) {
+                Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
+                Maze::updateDistances();
+                return true;
+            }
+            if (!Navigator::sprintDistance(H, fwdSpeed, false)) {
+                return false;
+            }
+            Maze::applyAction(ACTION_FORWARD);
+            scanAtCellBoundary = true;
+            return true;
+#endif
         }
 
         case ACTION_TURN_AROUND:
@@ -951,7 +990,7 @@ void runFastRun() {
 // ==============================================================================
 // RETURN TO START CALMLY (KEMBALI KE START (0,0) SMOOTH KECEPATAN STANDAR)
 // Dipanggil otomatis setelah Mode 4 (Fast Run / Sprint) mencapai Goal.
-// Memakai kecepatan standar (RETURN_SPEED_FORWARD = 175 PWM) dan gerak mulus
+// Memakai kecepatan standar (RETURN_SPEED_FORWARD = 115 PWM) dan gerak mulus
 // tepi-ke-tepi identik dengan Web Simulator (tanpa berhenti sel-per-sel).
 // ==============================================================================
 void returnToStartCalmly() {

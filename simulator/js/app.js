@@ -1131,10 +1131,15 @@ class MicromouseSimulatorApp {
                 this.leds.led2 = right;
                 this.leds.board = front;
 
-                let actLabel = 'SLALOM FWD';
+                let actLabel = 'CRUISE FWD';
                 if (!left) {
-                    actLabel = 'SLALOM LEFT';
-                    this.queueSmoothScanArc(-90, R, slalomMmS, fwdMmS, SPEEDS.scanTurn, SPEEDS.scanForward, 'scan', ACTION.TURN_LEFT);
+                    if (ROBOT_SPEC.enableScanSlalom) {
+                        actLabel = 'SLALOM LEFT';
+                        this.queueSmoothScanArc(-90, R, slalomMmS, fwdMmS, SPEEDS.scanTurn, SPEEDS.scanForward, 'scan', ACTION.TURN_LEFT);
+                    } else {
+                        actLabel = 'PIVOT LEFT';
+                        this.queueSmoothPivotTurn(-90, R, fwdMmS, SPEEDS.scanDegPerSec, SPEEDS.scanForward, SPEEDS.scanTurn, 'scan', ACTION.TURN_LEFT);
+                    }
                 } else if (!front) {
                     actLabel = 'CRUISE FWD';
                     this.motionQueue.push({
@@ -1151,8 +1156,13 @@ class MicromouseSimulatorApp {
                         },
                     });
                 } else if (!right) {
-                    actLabel = 'SLALOM RIGHT';
-                    this.queueSmoothScanArc(90, R, slalomMmS, fwdMmS, SPEEDS.scanTurn, SPEEDS.scanForward, 'scan', ACTION.TURN_RIGHT);
+                    if (ROBOT_SPEC.enableScanSlalom) {
+                        actLabel = 'SLALOM RIGHT';
+                        this.queueSmoothScanArc(90, R, slalomMmS, fwdMmS, SPEEDS.scanTurn, SPEEDS.scanForward, 'scan', ACTION.TURN_RIGHT);
+                    } else {
+                        actLabel = 'PIVOT RIGHT';
+                        this.queueSmoothPivotTurn(90, R, fwdMmS, SPEEDS.scanDegPerSec, SPEEDS.scanForward, SPEEDS.scanTurn, 'scan', ACTION.TURN_RIGHT);
+                    }
                 } else {
                     actLabel = 'DEAD-END 180';
                     this.queueSmoothDeadEnd180(R, fwdMmS, SPEEDS.scanDegPerSec, SPEEDS.scanForward, SPEEDS.scanTurn, 'scan');
@@ -1187,6 +1197,48 @@ class MicromouseSimulatorApp {
             onDone: () => {
                 this.robotMaze.applyAction(ACTION.FORWARD);
                 this.atCellBoundary = true;
+            },
+        });
+    }
+
+    queueSmoothPivotTurn(deltaDeg, leadMm, fwdMmS, turnDegS, fwdPwm, turnPwm, trailKey, turnAction) {
+        const H = ROBOT_SPEC.cellSizeMm * 0.5;
+        this.motionQueue.push({
+            type: 'MOVE_MM',
+            distanceMm: H - leadMm,
+            mmPerSec: fwdMmS,
+            pwm: fwdPwm,
+            trailKey,
+            rampUp: false,
+            brakeAtEnd: true,
+        });
+        this.motionQueue.push({
+            type: 'TURN',
+            deltaDeg,
+            degPerSec: turnDegS,
+            pwm: turnPwm,
+            onDone: () => {
+                this.robotMaze.applyAction(turnAction);
+                this.sensors.flushFilter(this.trueMaze, this.robot.xMm, this.robot.yMm, this.robot.headingDeg);
+                if (this.sensors.hasWallFront()) {
+                    this.robotMaze.setWall(this.robotMaze.posX, this.robotMaze.posY, this.robotMaze.currentHeading);
+                    this.robotMaze.updateDistances();
+                    this.atCellBoundary = false;
+                } else {
+                    this.motionQueue.push({
+                        type: 'MOVE_MM',
+                        distanceMm: H,
+                        mmPerSec: fwdMmS,
+                        pwm: fwdPwm,
+                        trailKey,
+                        rampUp: true,
+                        brakeAtEnd: false,
+                        onDone: () => {
+                            this.robotMaze.applyAction(ACTION.FORWARD);
+                            this.atCellBoundary = true;
+                        },
+                    });
+                }
             },
         });
     }
@@ -1494,7 +1546,11 @@ class MicromouseSimulatorApp {
                     });
                 } else if (next === ACTION.TURN_LEFT || next === ACTION.TURN_RIGHT) {
                     const delta = next === ACTION.TURN_LEFT ? -90 : 90;
-                    this.queueSmoothScanArc(delta, R, curSlalomMmS, curFwdMmS, curTurnPwm, curFwdPwm, curTrailKey, next);
+                    if (ROBOT_SPEC.enableScanSlalom) {
+                        this.queueSmoothScanArc(delta, R, curSlalomMmS, curFwdMmS, curTurnPwm, curFwdPwm, curTrailKey, next);
+                    } else {
+                        this.queueSmoothPivotTurn(delta, R, curFwdMmS, curTurnDegS, curFwdPwm, curTurnPwm, curTrailKey, next);
+                    }
                 } else if (next === ACTION.TURN_AROUND) {
                     this.queueSmoothDeadEnd180(R, curFwdMmS, curTurnDegS, curFwdPwm, curTurnPwm, curTrailKey);
                 } else {

@@ -180,8 +180,12 @@ bool Navigator::sprintDistance(float targetDistance, float cruiseSpeed, bool bra
             break;
         }
 
-        // Center-lock dinding depan: aktif setelah menempuh > 60mm agar gangguan di awal sel tidak memutus langkah
-        if (currentDistance > 60.0f && irData.frontCenter >= WALL_FRONT_STOP_ADC) {
+        // Center-lock dinding depan:
+        // - Saat meluncur lurus kontinu (brakeAtEnd == false): aktif setelah > 60mm
+        // - Saat deselerasi pendek ke pusat sel sebelum pivot 90/180 (brakeAtEnd == true, jarak < 90mm): aktif setelah > 15mm
+        //   agar posisi henti selalu terkunci presisi di jarak ideal dinding depan (anti-drift longitudinal).
+        const float frontLockMinDist = (brakeAtEnd && targetDistance < 90.0f) ? 15.0f : 60.0f;
+        if (currentDistance > frontLockMinDist && irData.frontCenter >= WALL_FRONT_STOP_ADC) {
             forceBrake = true;
             break;
         }
