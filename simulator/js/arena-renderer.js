@@ -195,7 +195,7 @@ export class ArenaRenderer {
         }
 
         // 2. Optimal Fastest Path overlay (Slalom Mengular smooth curve or orthogonal fallback)
-        if (options.showOptimalPath) {
+        if (options.showOptimalPath && robotMaze.mazeMapped) {
             if (fastestPathPoints && fastestPathPoints.length > 1) {
                 ctx.save();
                 ctx.beginPath();

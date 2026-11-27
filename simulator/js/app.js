@@ -203,8 +203,7 @@ class MicromouseSimulatorApp {
             this.stopRun(false);
             this.robotMaze.resetWalls();
             this.robotMaze.eraseFlash();
-            this.fastPath = [];
-            this.fastPathCells = [];
+            this.clearFastPathPreview();
             this.resetRobotToStart(true);
             this.selectedMode = MODE.SCAN_MAZE;
             this.updateModeLeds();
@@ -228,8 +227,7 @@ class MicromouseSimulatorApp {
             this.stopRun(false);
             this.trueMaze.generateRandom();
             this.robotMaze.resetWalls();
-            this.fastPath = [];
-            this.fastPathCells = [];
+            this.clearFastPathPreview();
             this.resetRobotToStart(true);
             this.selectedMode = MODE.SCAN_MAZE;
             this.updateModeLeds();
@@ -243,6 +241,7 @@ class MicromouseSimulatorApp {
             this.stopRun(false);
             this.trueMaze.clearInterior();
             this.robotMaze.resetWalls();
+            this.clearFastPathPreview();
             this.resetRobotToStart(true);
             this.renderFastPathPills();
             this.updateUIControls();
@@ -436,13 +435,12 @@ class MicromouseSimulatorApp {
         presetSel.value = this.presetId;
         this.trueMaze.loadPreset(this.presetId);
 
-        if (this.robotMaze.loadFromFlash()) {
+        if (this.robotMaze.loadFromFlash(this.trueMaze.getSignature())) {
             this.selectedMode = MODE.FAST_RUN;
             this.refreshFastestPathPreview();
         } else {
             this.selectedMode = MODE.SCAN_MAZE;
-            this.fastPath = [];
-            this.fastPathCells = [];
+            this.clearFastPathPreview();
         }
 
         this.resetRobotToStart(true);
@@ -457,8 +455,7 @@ class MicromouseSimulatorApp {
         this.stopRun(false);
         this.trueMaze.loadPreset(presetId);
         this.robotMaze.resetWalls();
-        this.fastPath = [];
-        this.fastPathCells = [];
+        this.clearFastPathPreview();
         this.resetRobotToStart(true);
         this.selectedMode = MODE.SCAN_MAZE;
         this.updateModeLeds();
@@ -718,8 +715,7 @@ class MicromouseSimulatorApp {
             this.resetRobotToStart(true);
             this.robotMaze.setTarget(TARGET.GOAL);
             this.trails.scan = [{ x: this.robot.xMm, y: this.robot.yMm }];
-            this.fastPath = [];
-            this.fastPathCells = [];
+            this.clearFastPathPreview();
             this.renderFastPathPills();
             this.logSerial('>>> MODE 3: SCAN MAZE (State-Space Turn-Aware Floodfill -> GOAL) <<<', 'accent');
         } else if (this.selectedMode === MODE.FAST_RUN) {
@@ -795,11 +791,16 @@ class MicromouseSimulatorApp {
     // ==========================================================================
     // MODE 4: FAST RUN (SLALOM MENGULAR 45°/90°/180° ATAU ORTOGONAL KLASIK)
     // ==========================================================================
+    clearFastPathPreview() {
+        this.fastPath = [];
+        this.fastPathCells = [];
+        this.fastPathPoints = [];
+        this.fastStepIndex = -1;
+    }
+
     refreshFastestPathPreview() {
         if (!this.robotMaze.mazeMapped) {
-            this.fastPath = [];
-            this.fastPathCells = [];
-            this.fastPathPoints = [];
+            this.clearFastPathPreview();
             this.renderFastPathPills();
             return;
         }
