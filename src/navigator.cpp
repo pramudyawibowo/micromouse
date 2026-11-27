@@ -78,7 +78,7 @@ bool Navigator::sprintDistance(float targetDistance, float cruiseSpeed, bool bra
     float vComp = (vBat > 3.0f) ? (3.85f / constrain(vBat, 3.2f, 4.3f)) : 1.0f;
     float speedRatio = SCAN_SPEED_FORWARD / constrain(cruiseSpeed, 40.0f, 255.0f);
     uint32_t targetDurationMs = (uint32_t)(cellFraction * TIME_PER_CELL_NOMINAL_MS * speedRatio * vComp);
-    if (targetDurationMs < 80) targetDurationMs = 80;
+    if (targetDurationMs < 40) targetDurationMs = 40;
     const uint32_t maxEncoderlessMs = targetDurationMs + 500;
 
     uint32_t lastLoop = millis();
@@ -260,35 +260,91 @@ bool Navigator::sprintDistance(float targetDistance, float cruiseSpeed, bool bra
 }
 
 // ==============================================================================
-// SMOOTH CURVE / SLALOM TURN 90° (MENGULAR DENGAN KINEMATIKA + CLOSED-LOOP PD)
-// Roda belakang terus berputar maju saat menikung 90 derajat mengikuti kurva busur.
+// SMOOTH CURVE / SLALOM ARC (BUSUR KONTINU 45° / 90° / 180° DENGAN ACCUMULATED YAW)
+// Mendukung:
+// - Busur sempit Scan/Return (R <= 55 mm, misal R = 45 mm): satu roda poros alami
+//   (W/2 = 41 mm ≈ 45 mm) agar belok halus tanpa berhenti di sel.
+// - Busur lebar Fast Run (R = 90 mm / 100 mm): kedua roda maju dengan rasio kinematik
+//   dan kendali closed-loop PD Gyro Z + pelindung optik dinding.
+// Menggunakan akumulasi selisih Yaw (bukan wrapAngle langsung ke target) sehingga
+// belokan 180° hairpin bebas dari glitch loncatan tanda +-180°.
 // ==============================================================================
-bool Navigator::smoothCurveTurn(bool turnLeft, float baseSpeed) {
+bool Navigator::smoothCurveArc(bool turnLeft, float angleDeg, float radiusMm, float baseSpeed, bool brakeAtEnd) {
+    if (angleDeg <= 0.5f) return true;
+    const bool tightScanArc = (radiusMm <= 55.0f);
+    const float halfTrack = WHEEL_BASE_MM * 0.5f; // 41.0 mm
+
+    if (baseSpeed < 165.0f) baseSpeed = 170.0f;
+
+    // Fallback aman jika IMU MPU6050 tidak tersedia (berbasis encoder arc atau timing)
     if (!IMU::isAvailable()) {
-        // Fallback aman ke pivot turn jika IMU tidak tersedia
-        return turn90(turnLeft, baseSpeed);
+        Motors::enable();
+        Encoders::reset();
+        const float angleRad = angleDeg * (PI / 180.0f);
+        const float outerArcMm = angleRad * (radiusMm + halfTrack);
+        const float innerRatio = tightScanArc
+            ? 0.0f
+            : constrain((radiusMm - halfTrack) / (radiusMm + halfTrack), 0.35f, 0.70f);
+        int16_t outerPwm = (int16_t)constrain(baseSpeed, 165.0f, 255.0f);
+        int16_t innerPwm = tightScanArc ? 0 : (int16_t)constrain(baseSpeed * innerRatio, 150.0f, baseSpeed);
+
+        if (turnLeft) Motors::setSpeeds(innerPwm, outerPwm);
+        else          Motors::setSpeeds(outerPwm, innerPwm);
+
+        float vBat = Battery::getVoltage();
+        float vComp = (vBat > 3.0f) ? (3.85f / constrain(vBat, 3.2f, 4.3f)) : 1.0f;
+        float speedRatio = SCAN_SPEED_FORWARD / constrain(baseSpeed, 40.0f, 255.0f);
+        uint32_t estMs = (uint32_t)((outerArcMm / CELL_SIZE_MM) * TIME_PER_CELL_NOMINAL_MS * speedRatio * vComp);
+        if (estMs < 90) estMs = 90;
+
+        uint32_t t0 = millis();
+        while ((millis() - t0) < (estMs + 350)) {
+            if (UI::checkEmergencyStop()) { emergencyStop(); return false; }
+            if (Encoders::isAvailable()) {
+                float outerDist = turnLeft ? fabs(Encoders::getRightDistanceMm()) : fabs(Encoders::getLeftDistanceMm());
+                if (outerDist >= outerArcMm) break;
+            } else if ((millis() - t0) >= estMs) {
+                break;
+            }
+            delay(2);
+        }
+        if (brakeAtEnd) {
+            Motors::brake();
+            delay(25);
+            Motors::coast();
+            isCruising = false;
+        } else {
+            Motors::coast();
+            isCruising = true;
+        }
+        return true;
     }
 
-    if (baseSpeed < 170.0f) baseSpeed = 170.0f; // STRICT FLOOR: Kecepatan kurva minimal 170 PWM
     Motors::enable();
     IMU::update();
-    float startYaw = IMU::getYaw();
-    float targetYawChange = turnLeft ? 90.0f : -90.0f; // Left: +90 deg (CCW), Right: -90 deg (CW)
-    float targetYaw = wrapAngleDeg(startYaw + targetYawChange);
+    float prevYaw = IMU::getYaw();
+    float accumYaw = 0.0f;
+    const float targetYawChange = turnLeft ? angleDeg : -angleDeg; // Left: +deg (CCW), Right: -deg (CW)
 
-    // Roda inner tetap diberi daya minimum 150 PWM agar motor N20 tidak mogok
-    const float innerRatio = 0.45f;
     float outerSpeed = baseSpeed;
-    float innerSpeed = baseSpeed * innerRatio;
-    if (innerSpeed < 150.0f) innerSpeed = 150.0f;
+    float innerSpeed = 0.0f;
+    if (!tightScanArc) {
+        float kinRatio = constrain((radiusMm - halfTrack) / (radiusMm + halfTrack), 0.35f, 0.72f);
+        innerSpeed = baseSpeed * kinRatio;
+        if (innerSpeed < 150.0f) {
+            innerSpeed = 150.0f;
+            outerSpeed = constrain(baseSpeed + 20.0f, 175.0f, 255.0f);
+        }
+    }
 
+    const uint32_t timeoutMs = (angleDeg > 120.0f) ? 2400 : ((angleDeg > 60.0f) ? 1400 : 950);
     uint32_t tStart = millis();
     uint32_t lastLoop = millis();
     uint32_t lastLoopUs = micros();
     float lastDiff = targetYawChange;
     bool firstSample = true;
 
-    while ((millis() - tStart) < 1400) { // Max timeout 1.4s
+    while ((millis() - tStart) < timeoutMs) {
         if (UI::checkEmergencyStop()) {
             emergencyStop();
             return false;
@@ -303,8 +359,14 @@ bool Navigator::smoothCurveTurn(bool turnLeft, float baseSpeed) {
         lastLoopUs = nowUs;
         if (dt <= 0.0001f || dt > 0.05f) dt = 0.005f;
 
-        float diff = wrapAngleDeg(targetYaw - IMU::getYaw());
-        if (fabs(diff) < 2.5f) {
+        float curYaw = IMU::getYaw();
+        accumYaw += wrapAngleDeg(curYaw - prevYaw);
+        prevYaw = curYaw;
+
+        float diff = targetYawChange - accumYaw;
+        if (fabs(diff) < 2.2f ||
+            (turnLeft && accumYaw >= (angleDeg - 2.0f)) ||
+            (!turnLeft && accumYaw <= -(angleDeg - 2.0f))) {
             break;
         }
 
@@ -323,9 +385,6 @@ bool Navigator::smoothCurveTurn(bool turnLeft, float baseSpeed) {
             if (ir.left > 1500) {
                 opticalTrim -= constrain((float)(ir.left - 1500) * 0.035f, 6.0f, 25.0f);
             }
-            if (ir.frontCenter > 1300) {
-                opticalTrim += 18.0f;
-            }
         } else {
             uint16_t outerDist = (ir.frontLeft > ir.left) ? ir.frontLeft : ir.left;
             if (outerDist > 1100) {
@@ -334,113 +393,28 @@ bool Navigator::smoothCurveTurn(bool turnLeft, float baseSpeed) {
             if (ir.right > 1500) {
                 opticalTrim -= constrain((float)(ir.right - 1500) * 0.035f, 6.0f, 25.0f);
             }
-            if (ir.frontCenter > 1300) {
-                opticalTrim += 18.0f;
-            }
-        }
-
-        // Jika roda dalam sudah menyentuh lantai 150 PWM, salurkan sisa kebutuhan torsi ke roda luar
-        float signedTurnDemand = (turnLeft ? gyroTrim : -gyroTrim) + opticalTrim;
-        float rawInner = innerSpeed - signedTurnDemand;
-        float boostOuter = (rawInner < 150.0f) ? (150.0f - rawInner) * 0.5f : 0.0f;
-        int16_t innerPwm = (int16_t)constrain(rawInner, 150.0f, baseSpeed);
-        int16_t outerPwm = (int16_t)constrain(outerSpeed + boostOuter + opticalTrim * 0.5f, 150.0f, 255.0f);
-
-        if (turnLeft) {
-            Motors::setSpeeds(innerPwm, outerPwm);
-        } else {
-            Motors::setSpeeds(outerPwm, innerPwm);
-        }
-
-        while ((millis() - lastLoop) < 5) {}
-        lastLoop = millis();
-    }
-
-    Motors::coast();
-    delayWithIMU(5);
-    return true;
-}
-
-// ==============================================================================
-// SMOOTH CURVE TURN 45° (GERAKAN MENGULAR MASUK/KELUAR JALUR DIAGONAL)
-// ==============================================================================
-bool Navigator::smoothCurveTurn45(bool turnLeft, float baseSpeed) {
-    if (!IMU::isAvailable()) {
-        // Fallback aman berbasis waktu singkat jika IMU tidak tersedia
-        Motors::enable();
-        int16_t spd = (int16_t)constrain(baseSpeed, 165.0f, 220.0f);
-        if (turnLeft) Motors::setSpeeds(-spd, spd);
-        else          Motors::setSpeeds(spd, -spd);
-        uint32_t t0 = millis();
-        while ((millis() - t0) < 150) {
-            if (UI::checkEmergencyStop()) { emergencyStop(); return false; }
-            delay(2);
-        }
-        Motors::brake();
-        delay(20);
-        return true;
-    }
-
-    if (baseSpeed < 165.0f) baseSpeed = 165.0f; // STRICT FLOOR: Kecepatan kurva 45 minimal 165 PWM
-    Motors::enable();
-    IMU::update();
-    float startYaw = IMU::getYaw();
-    float targetYawChange = turnLeft ? 45.0f : -45.0f; // Left: +45 deg (CCW), Right: -45 deg (CW)
-    float targetYaw = wrapAngleDeg(startYaw + targetYawChange);
-
-    const float innerRatio = 0.55f;
-    float outerSpeed = baseSpeed;
-    float innerSpeed = baseSpeed * innerRatio;
-    if (innerSpeed < 150.0f) innerSpeed = 150.0f;
-
-    uint32_t tStart = millis();
-    uint32_t lastLoop = millis();
-    uint32_t lastLoopUs = micros();
-    float lastDiff = targetYawChange;
-    bool firstSample = true;
-
-    while ((millis() - tStart) < 900) { // Max timeout 0.9s
-        if (UI::checkEmergencyStop()) {
-            emergencyStop();
-            return false;
-        }
-
-        IMU::update();
-        Sensors::update();
-        IRSensorData ir = Sensors::getFiltered();
-
-        uint32_t nowUs = micros();
-        float dt = (nowUs - lastLoopUs) * 1e-6f;
-        lastLoopUs = nowUs;
-        if (dt <= 0.0001f || dt > 0.05f) dt = 0.005f;
-
-        float diff = wrapAngleDeg(targetYaw - IMU::getYaw());
-        if (fabs(diff) < 2.0f) {
-            break;
-        }
-
-        float dDiff = firstSample ? 0.0f : ((diff - lastDiff) / dt);
-        firstSample = false;
-        lastDiff = diff;
-        float gyroTrim = (diff * PID_CURVE_KP) + (dDiff * PID_CURVE_KD);
-
-        float opticalTrim = 0.0f;
-        if (turnLeft) {
-            if (ir.frontRight > 1200) opticalTrim += 15.0f;
-            if (ir.left > 1500) opticalTrim -= 15.0f;
-        } else {
-            if (ir.frontLeft > 1200) opticalTrim += 15.0f;
-            if (ir.right > 1500) opticalTrim -= 15.0f;
         }
         if (ir.frontCenter > 1300) {
-            opticalTrim += 15.0f;
+            opticalTrim += 18.0f;
         }
 
         float signedTurnDemand = (turnLeft ? gyroTrim : -gyroTrim) + opticalTrim;
-        float rawInner = innerSpeed - signedTurnDemand;
-        float boostOuter = (rawInner < 150.0f) ? (150.0f - rawInner) * 0.4f : 0.0f;
-        int16_t innerPwm = (int16_t)constrain(rawInner, 150.0f, baseSpeed);
-        int16_t outerPwm = (int16_t)constrain(outerSpeed + boostOuter, 150.0f, 255.0f);
+        int16_t innerPwm = 0;
+        int16_t outerPwm = (int16_t)constrain(outerSpeed, 165.0f, 255.0f);
+
+        if (tightScanArc) {
+            // Busur sempit Scan/Return (R ≈ 45 mm): roda dalam stasioner halus, roda luar meluncur mulus
+            float remFrac = constrain(fabs(diff) / angleDeg, 0.0f, 1.0f);
+            float cmdOuter = 155.0f + (outerSpeed - 155.0f) * constrain(remFrac * 1.4f, 0.25f, 1.0f) + opticalTrim * 0.4f;
+            outerPwm = (int16_t)constrain(cmdOuter, 155.0f, 235.0f);
+            innerPwm = 0;
+        } else {
+            // Busur lebar Fast Run (R = 90 / 100 mm): kedua roda maju aktif dengan lantai 150 PWM
+            float rawInner = innerSpeed - signedTurnDemand;
+            float boostOuter = (rawInner < 150.0f) ? (150.0f - rawInner) * 0.5f : 0.0f;
+            innerPwm = (int16_t)constrain(rawInner, 150.0f, outerSpeed);
+            outerPwm = (int16_t)constrain(outerSpeed + boostOuter + opticalTrim * 0.5f, 150.0f, 255.0f);
+        }
 
         if (turnLeft) {
             Motors::setSpeeds(innerPwm, outerPwm);
@@ -452,24 +426,42 @@ bool Navigator::smoothCurveTurn45(bool turnLeft, float baseSpeed) {
         lastLoop = millis();
     }
 
-    Motors::brake();
-    delayWithIMU(15);
+    if (brakeAtEnd) {
+        Motors::brake();
+        delayWithIMU(25);
+        Motors::coast();
+        isCruising = false;
+    } else {
+        Motors::coast();
+        isCruising = true;
+        delayWithIMU(5);
+    }
     return true;
 }
 
+bool Navigator::smoothCurveTurn(bool turnLeft, float baseSpeed) {
+    return smoothCurveArc(turnLeft, 90.0f, CURVE_TURN_RADIUS_MM, baseSpeed, false);
+}
+
+bool Navigator::smoothCurveTurn45(bool turnLeft, float baseSpeed) {
+    return smoothCurveArc(turnLeft, 45.0f, DIAG_CURVE_RADIUS_MM, baseSpeed, false);
+}
+
 // ==============================================================================
-// SPRINT DIAGONAL (LURUS CEPAT PADA SUMBU 45 DERAJAT DENGAN CLOSED-LOOP PD)
-// Tiap langkah diagonal menempuh hipotenusa sqrt(180^2 + 180^2) = 254.56 mm.
+// SPRINT DIAGONAL DISTANCE (LURUS CEPAT PADA SUMBU 45° DENGAN JARAK EKSAK mm)
+// Mengalir langsung dari kurva masuk 45° ke kurva keluar 45° tanpa rem antar-segmen.
 // ==============================================================================
-bool Navigator::sprintDiagonal(float numDiagonalSteps, float cruiseSpeed) {
-    if (numDiagonalSteps <= 0.0f) return true;
+bool Navigator::sprintDiagonalDistance(float targetDistance, float cruiseSpeed, bool brakeAtEnd) {
+    if (targetDistance <= 0.5f) return true;
     if (cruiseSpeed < 150.0f) cruiseSpeed = 150.0f; // STRICT FLOOR: Kecepatan diagonal minimal 150 PWM
     Motors::enable();
     Encoders::reset();
     IMU::update();
-    float startYaw = IMU::getYaw();
+    float rawYaw = IMU::getYaw();
+    // Snap ke kelipatan 45° terdekat bila masuk dari kurva 45°
+    float snapped45 = roundf(rawYaw / 45.0f) * 45.0f;
+    float startYaw = (fabs(wrapAngleDeg(rawYaw - snapped45)) < 20.0f) ? wrapAngleDeg(snapped45) : rawYaw;
 
-    float targetDistance = numDiagonalSteps * CELL_DIAGONAL_MM;
     float currentDistance = 0.0f;
     const float minSpeed = 150.0f;
 
@@ -477,13 +469,14 @@ bool Navigator::sprintDiagonal(float numDiagonalSteps, float cruiseSpeed) {
     float vBat = Battery::getVoltage();
     float vComp = (vBat > 3.0f) ? (3.85f / constrain(vBat, 3.2f, 4.3f)) : 1.0f;
     float speedRatio = SCAN_SPEED_FORWARD / constrain(cruiseSpeed, 40.0f, 255.0f);
-    uint32_t targetDurationMs = (uint32_t)(numDiagonalSteps * 1.4142f * TIME_PER_CELL_NOMINAL_MS * speedRatio * vComp);
-    if (targetDurationMs < 100) targetDurationMs = 100;
+    uint32_t targetDurationMs = (uint32_t)((targetDistance / CELL_SIZE_MM) * TIME_PER_CELL_NOMINAL_MS * speedRatio * vComp);
+    if (targetDurationMs < 50) targetDurationMs = 50;
 
     uint32_t lastLoop = millis();
     uint32_t lastLoopUs = micros();
     float lastPostDiff = 0.0f;
     bool hadPost = false;
+    bool forceBrake = false;
 
     while (currentDistance < targetDistance) {
         if (UI::checkEmergencyStop()) {
@@ -516,17 +509,17 @@ bool Navigator::sprintDiagonal(float numDiagonalSteps, float cruiseSpeed) {
             }
         }
 
-        // Profil kecepatan S-Curve diagonal
+        // Profil kecepatan S-Curve diagonal (skip ramp-up jika sudah cruising dari kurva 45°)
         float speed = cruiseSpeed;
         float remaining = targetDistance - currentDistance;
-        const float rampUpDist = 50.0f;
-        const float rampDownDist = 65.0f;
+        const float rampUpDist = 35.0f;
+        const float rampDownDist = 55.0f;
 
-        if (currentDistance < rampUpDist) {
+        if (!isCruising && currentDistance < rampUpDist) {
             float s = constrain(currentDistance / rampUpDist, 0.0f, 1.0f);
             float smoothFactor = s * s * (3.0f - 2.0f * s);
             speed = minSpeed + (cruiseSpeed - minSpeed) * smoothFactor;
-        } else if (remaining < rampDownDist) {
+        } else if (brakeAtEnd && remaining < rampDownDist) {
             float s = constrain(remaining / rampDownDist, 0.0f, 1.0f);
             float smoothFactor = s * s * (3.0f - 2.0f * s);
             speed = minSpeed + (cruiseSpeed - minSpeed) * smoothFactor;
@@ -557,9 +550,8 @@ bool Navigator::sprintDiagonal(float numDiagonalSteps, float cruiseSpeed) {
         if (ir.right > 1400) steeringCorrection -= 15.0f;
 
         // Pengaman Darurat Tabrakan Depan pada Sprint Diagonal
-        if (ir.frontCenter > 850) {
-            Motors::brake();
-            delayWithIMU(20);
+        if (ir.frontCenter > WALL_FRONT_TOO_CLOSE_ADC) {
+            forceBrake = true;
             break;
         }
 
@@ -574,9 +566,20 @@ bool Navigator::sprintDiagonal(float numDiagonalSteps, float cruiseSpeed) {
         lastLoop = millis();
     }
 
-    Motors::brake();
-    delayWithIMU(20);
+    if (brakeAtEnd || forceBrake) {
+        Motors::brake();
+        delayWithIMU(20);
+        Motors::coast();
+        isCruising = false;
+    } else {
+        Motors::coast();
+        isCruising = true;
+    }
     return true;
+}
+
+bool Navigator::sprintDiagonal(float numDiagonalSteps, float cruiseSpeed) {
+    return sprintDiagonalDistance(numDiagonalSteps * (CELL_SIZE_MM * 0.5f * 1.41421356f), cruiseSpeed, false);
 }
 
 // ==============================================================================

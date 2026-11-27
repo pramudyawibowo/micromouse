@@ -163,10 +163,20 @@ Program dirancang secara modular dan berorientasi objek dalam C++:
            │
            ▼ (Goal tercapai — misal (2,2)–(3,3) pada 6×6)
 ┌──────────────────────────────────────────┐
-│  GOAL REACHED! MAP WALLS & SIMPAN FLASH  │
-│  - Dinding sel Goal dipetakan terlebih   │
-│    dahulu, lalu disimpan + Checksum      │
-│  - Target Floodfill beralih ke (0,0)     │
+│  FASE 1 SELESAI: GOAL REACHED!           │
+│  - Dinding sel Goal dipetakan & disimpan │
+│    checkpoint ke Flash (Magic + CRC)     │
+│  - Target beralih ke TARGET_EXPLORE      │
+└──────────────────────────────────────────┘
+           │
+           ▼ (Eksplorasi sisa sel labirin)
+┌──────────────────────────────────────────┐
+│  FASE 2: FULL-MAZE EXPLORATION           │
+│  - State-Space Floodfill menargetkan sel │
+│    belum terjamah (!visited) terdekat    │
+│  - Memetakan 100% sel terjangkau agar    │
+│    Fast Run menemukan jalur paling cepat │
+│  - Selesai 100% -> Simpan Flash penuh!   │
 └──────────────────────────────────────────┘
            │
            ▼ (Kembali ke Start)
@@ -278,7 +288,7 @@ Sensor Dinding ─►│ [LOOP 2: WALL OFFSET + GYRO PD] ► PWM Steering       
 ### 2. Tampilan Menu OLED (SSD1306)
 - **Menu Utama**: Nomor mode, voltase & persentase baterai, *Speed Tier* (di Mode 4), serta status tombol.
 - **Diagnostics Screen**: Nilai voltase, sudut Yaw, odometer encoder, status dinding `[L F R]`, dan grafik batang 5 sensor IR.
-- **Maze Screen**: Koordinat sel $(X,Y)$, orientasi `(N/E/S/W)`, status `SCAN`/`RETURN`, dan aksi Floodfill berikutnya.
+- **Maze Screen**: Koordinat sel $(X,Y)$, orientasi `(N/E/S/W)`, status `SCAN`/`EXPLORE`/`RETURN`, dan aksi Floodfill berikutnya.
 - **Fast Run Screen**: Nomor langkah aktif, perintah (`SPRINT`, `TURN 90 <`, `TURN 90 >`, `PIVOT 180`, `FINISH!`), dan jarak tempuh.
 - **Lap Result & Mini-Map**: Menampilkan waktu tempuh presisi milidetik beserta peta grafis dinamis labirin dan posisi robot.
 
@@ -309,9 +319,9 @@ Untuk mempertahankan peta labirin setelah daya dimatikan:
   - **STM32F411CE (512 KB Flash)**: **Sector 7** di `0x08060000` (128 KB).
   - **STM32F401CC (256 KB Flash)**: **Sector 5** di `0x08020000` (128 KB).
 - **Layout Data di Flash**:
-  1. `uint32_t magicNumber` — `0xA55A0000 | (MAZE_WIDTH << 8) | MAZE_HEIGHT` (otomatis memvalidasi kesesuaian dimensi grid).
-  2. `uint8_t walls[MAZE_WIDTH][MAZE_HEIGHT]` — bitmask dinding seluruh sel (ditulis aman per 32-bit word).
-  3. `uint32_t checksum` — **FNV-1a 32-bit checksum** atas `magicNumber` + seluruh matriks dinding.
+  1. `uint32_t magicNumber` — `0xA55B0000 | (MAZE_WIDTH << 8) | MAZE_HEIGHT` (format v2: otomatis memvalidasi kesesuaian dimensi grid).
+  2. `uint8_t packed[MAZE_WIDTH][MAZE_HEIGHT]` — bit 0..3 menyimpan bitmask dinding (`N/E/S/W`) dan bit 4 (`0x10`) menyimpan flag `visited` per sel (ditulis aman per 32-bit word).
+  3. `uint32_t checksum` — **FNV-1a 32-bit checksum** atas `magicNumber` + seluruh matriks sel terpaket.
 - **Prosedur**:
   - Saat robot mencapai Goal dan saat selesai kembali ke Start `(0,0)`, [`Maze::saveToFlash()`](src/maze.cpp) membersihkan flag error Flash, menghapus sektor, dan menuliskan magic + peta dinding + checksum.
   - Saat booting, [`Maze::loadFromFlash()`](src/maze.cpp) memverifikasi magic dan checksum sebelum memuat peta ke RAM.
@@ -423,7 +433,8 @@ Sebelum memulai perlombaan, lakukan kalibrasi di dalam sel Start `(0,0)`:
 
 6. **State-Space Turn-Aware Floodfill (Prioritas Koridor Lurus Panjang)**:
    - Solver menghitung biaya optimal pada ruang state `(x, y, heading)` dengan penalti `TURN_PENALTY_COST = 15` (belok 90°) dan `30` (putar balik 180°).
-   - Dijamin bebas osilasi/loop secara matematis, memprioritaskan koridor lurus panjang untuk Fast Run, dan memprioritaskan sel yang sudah dijelajahi (*visited*) saat pulang ke `(0,0)`.
+   - Dijamin bebas osilasi/loop secara matematis, memprioritaskan koridor lurus panjang, dan memprioritaskan sel yang sudah dijelajahi (*visited*) saat pulang ke `(0,0)`.
+   - **Fast Run Pesimis (*Visited-Only*)**: `Maze::generateFastestPath()` menjalankan Floodfill dengan `visitedOnly = true` sehingga jalur balap Fast Run **100% hanya melewati sel yang benar-benar sudah di-scan** dan tidak pernah menerabas sel belum terpetakan yang mungkin berdinding.
 
 7. **Stopwatch Lap Timer & OLED Dynamic Mini-Map**:
    - Pengukuran waktu tempuh presisi milidetik sejak *GO* hingga garis finish.

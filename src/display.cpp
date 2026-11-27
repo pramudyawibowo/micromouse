@@ -229,6 +229,13 @@ void Display::showMazeStatus(uint8_t x, uint8_t y, Direction dir, Action nextAct
         } else {
             oled.println(F("TO START"));
         }
+    } else if (Maze::getTarget() == TARGET_EXPLORE) {
+        oled.print(F("EXPLORE: "));
+        if (isGoal) {
+            oled.println(F("100% DONE!"));
+        } else {
+            oled.println(F("FULL MAZE"));
+        }
     } else {
         oled.print(F("SCAN: "));
         if (isGoal) {
@@ -296,16 +303,28 @@ void Display::showFastRunStep(uint8_t step, uint8_t totalSteps, PathCommand cmd,
             oled.println(F(" mm"));
             break;
         case CMD_CURVE_LEFT:
-            oled.println(F("TURN 90 <"));
+            oled.println(F("SLALOM <"));
             oled.setTextSize(1);
             oled.setCursor(0, 38);
-            oled.println(F("Pivot Left 90 deg"));
+            oled.println(F("Smooth Curve 90 Left"));
             break;
         case CMD_CURVE_RIGHT:
-            oled.println(F("TURN 90 >"));
+            oled.println(F("SLALOM >"));
             oled.setTextSize(1);
             oled.setCursor(0, 38);
-            oled.println(F("Pivot Right 90 deg"));
+            oled.println(F("Smooth Curve 90 Right"));
+            break;
+        case CMD_UTURN_LEFT:
+            oled.println(F("UTURN 180<"));
+            oled.setTextSize(1);
+            oled.setCursor(0, 38);
+            oled.println(F("Hairpin Slalom Left"));
+            break;
+        case CMD_UTURN_RIGHT:
+            oled.println(F("UTURN 180>"));
+            oled.setTextSize(1);
+            oled.setCursor(0, 38);
+            oled.println(F("Hairpin Slalom Right"));
             break;
         case CMD_DIAG_ENTER_LEFT:
             oled.println(F("DIAG ENT <"));
@@ -326,7 +345,7 @@ void Display::showFastRunStep(uint8_t step, uint8_t totalSteps, PathCommand cmd,
             oled.setTextSize(1);
             oled.setCursor(0, 38);
             oled.print(F("Sprint: "));
-            oled.print((int)(count * CELL_DIAGONAL_MM));
+            oled.print((int)(count * 127.28f));
             oled.println(F(" mm"));
             break;
         case CMD_DIAG_EXIT_LEFT:

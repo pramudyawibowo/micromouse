@@ -12,8 +12,10 @@
 #include "display.h"
 
 // Direction coordinate offsets: North, East, South, West
+#if !ENABLE_SMOOTH_SCAN
 static const int8_t DIR_DX[4] = {0, 1, 0, -1};
 static const int8_t DIR_DY[4] = {1, 0, -1, 0};
+#endif
 
 enum OperatingMode : uint8_t {
     MODE_IDLE = 0,
@@ -28,6 +30,7 @@ static uint8_t selectedMenuMode = 1;
 static uint8_t fastRunSpeedTier = SPEED_TIER_AGGRESSIVE; // Default: Tier 2 (Agresif Cepat)
 static uint32_t lapStartTime = 0;
 static bool running = false;
+static bool scanAtCellBoundary = false;
 static uint32_t lastDiagPrint = 0;
 static uint32_t lastDisplayUpdate = 0;
 
@@ -43,6 +46,7 @@ void startSelectedMode();
 
 static void abortRunWithAlert() {
     running = false;
+    scanAtCellBoundary = false;
     Navigator::emergencyStop();
     Buzzer::playAlert();
     if (Display::isConnected()) {
@@ -50,25 +54,33 @@ static void abortRunWithAlert() {
     }
 }
 
+#if !ENABLE_SMOOTH_SCAN
 static bool canCruiseThroughNextCell(Direction heading) {
     int8_t nx = (int8_t)Maze::getX() + DIR_DX[heading];
     int8_t ny = (int8_t)Maze::getY() + DIR_DY[heading];
     if (nx < 0 || nx >= MAZE_WIDTH || ny < 0 || ny >= MAZE_HEIGHT) {
         return false;
     }
-    bool isTarget = (Maze::getTarget() == TARGET_START) ? (nx == 0 && ny == 0) : Maze::isGoalCell((uint8_t)nx, (uint8_t)ny);
+    MazeTarget tgt = Maze::getTarget();
+    // Hanya wajib mengerem penuh di sel target akhir (Goal fase 1 / Start fase 3);
+    // pada sel lurus biasa (termasuk saat TARGET_EXPLORE) tetap meluncur mulus (smooth cruise),
+    // dengan pengaman rem otomatis WALL_FRONT_STOP_ADC di dalam Navigator::sprintDistance().
+    bool isTerminalStop = (tgt == TARGET_START) ? (nx == 0 && ny == 0)
+                        : (tgt == TARGET_GOAL)  ? Maze::isGoalCell((uint8_t)nx, (uint8_t)ny)
+                        : false;
     uint16_t frontThresh = Sensors::getFrontThreshold();
     uint16_t safeMargin = (frontThresh > 50) ? (frontThresh - 50) : frontThresh;
-    return (!isTarget &&
+    return (!isTerminalStop &&
             !Maze::hasWallAt((uint8_t)nx, (uint8_t)ny, heading) &&
             Sensors::getFiltered().frontCenter < safeMargin);
 }
+#endif
 
 // Sensor-Based Reality & Corridor Guard:
 // Sensor IR fisik selalu menjadi otoritas tertinggi agar robot tidak pernah menabrak dinding nyata.
 static Action applySensorRealityGuard(Action next, bool front, bool left, bool right) {
-    // 1. Kunci lorong lurus saat menjelajah menuju GOAL (kecuali jika Floodfill memilih putar balik)
-    if (Maze::getTarget() == TARGET_GOAL && left && right && !front) {
+    // 1. Kunci lorong lurus saat menjelajah menuju GOAL / EXPLORE (kecuali jika Floodfill memilih putar balik)
+    if ((Maze::getTarget() == TARGET_GOAL || Maze::getTarget() == TARGET_EXPLORE) && left && right && !front) {
         if (next != ACTION_FORWARD && next != ACTION_TURN_AROUND) {
             DBG_PRINTLN(F("[CORRIDOR GUARD] Di dalam lorong lurus (kiri/kanan dinding, depan buka) -> Lanjut MAJU!"));
             next = ACTION_FORWARD;
@@ -283,118 +295,287 @@ void runDiagnostics() {
     }
 }
 
+// ==============================================================================
+// MODE 2: WALL FOLLOWER (ATURAN TANGAN KIRI - SMOOTH KONTINU SEPERTI SIMULATOR)
+// ==============================================================================
 void runWallFollower() {
-    Sensors::update();
-    IMU::update();
-    IRSensorData ir = Sensors::getFiltered();
-
     if (UI::checkEmergencyStop()) {
         abortRunWithAlert();
         return;
     }
 
+#if ENABLE_SMOOTH_SCAN
+    const float H = CELL_SIZE_MM * 0.5f;
+    const float R = SCAN_SLALOM_RADIUS_MM;
+
+    if (!scanAtCellBoundary) {
+        Sensors::flushFilter();
+        IMU::update();
+        bool front = Sensors::hasWallFront();
+        bool left  = Sensors::hasWallLeft();
+        bool right = Sensors::hasWallRight();
+
+        if (!left) {
+            if (!Navigator::turn90(true, SCAN_SPEED_TURN)) { abortRunWithAlert(); return; }
+        } else if (front) {
+            if (!right) {
+                if (!Navigator::turn90(false, SCAN_SPEED_TURN)) { abortRunWithAlert(); return; }
+            } else {
+                if (!Navigator::turn180(SCAN_SPEED_TURN)) { abortRunWithAlert(); return; }
+            }
+        }
+        if (!Navigator::sprintDistance(H, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+        scanAtCellBoundary = true;
+        return;
+    }
+
+    // Meluncur 45 mm masuk sel -> baca IR on-the-fly -> langsung slalom keluar!
+    if (!Navigator::sprintDistance(R, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+    Sensors::update();
+    IMU::update();
+    bool front = Sensors::hasWallFront();
+    bool left  = Sensors::hasWallLeft();
+    bool right = Sensors::hasWallRight();
+
+    if (!left) {
+        if (!Navigator::smoothCurveArc(true, 90.0f, R, SCAN_SPEED_TURN, false)) { abortRunWithAlert(); return; }
+        if (!Navigator::sprintDistance(R, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+        scanAtCellBoundary = true;
+    } else if (!front) {
+        if (!Navigator::sprintDistance(CELL_SIZE_MM - R, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+        scanAtCellBoundary = true;
+    } else if (!right) {
+        if (!Navigator::smoothCurveArc(false, 90.0f, R, SCAN_SPEED_TURN, false)) { abortRunWithAlert(); return; }
+        if (!Navigator::sprintDistance(R, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+        scanAtCellBoundary = true;
+    } else {
+        // Jalan buntu 3 dinding: deselerasi halus ke tengah sel -> putar 180° -> meluncur keluar
+        if (!Navigator::sprintDistance(H - R, SCAN_SPEED_FORWARD, true)) { abortRunWithAlert(); return; }
+        if (!Navigator::turn180(SCAN_SPEED_TURN)) { abortRunWithAlert(); return; }
+        if (!Navigator::sprintDistance(H, SCAN_SPEED_FORWARD, false)) { abortRunWithAlert(); return; }
+        scanAtCellBoundary = true;
+    }
+#else
+    Sensors::update();
+    IMU::update();
+    IRSensorData ir = Sensors::getFiltered();
     uint16_t frontThresh = Sensors::getFrontThreshold();
-    // Hanya berhenti & belok jika dinding depan benar-benar terdeteksi fisik nyata
     if (Sensors::hasWallFront() && ir.frontCenter >= frontThresh) {
         Navigator::emergencyStop();
         Buzzer::beep(1500, 40);
         delay(40);
-
-        Navigator::ensureFrontWallClearance();
-
         Sensors::flushFilter();
         bool ok = true;
-        if (!Sensors::hasWallLeft()) {
-            ok = Navigator::turn90(true, SCAN_SPEED_TURN);
-        } else if (!Sensors::hasWallRight()) {
-            ok = Navigator::turn90(false, SCAN_SPEED_TURN);
-        } else {
-            ok = Navigator::turn180(SCAN_SPEED_TURN);
-        }
-        if (!ok) {
-            abortRunWithAlert();
-            return;
-        }
+        if (!Sensors::hasWallLeft())       ok = Navigator::turn90(true, SCAN_SPEED_TURN);
+        else if (!Sensors::hasWallRight()) ok = Navigator::turn90(false, SCAN_SPEED_TURN);
+        else                               ok = Navigator::turn180(SCAN_SPEED_TURN);
+        if (!ok) { abortRunWithAlert(); return; }
         delay(50);
     } else {
         uint16_t safeMargin = (frontThresh > 50) ? (frontThresh - 50) : frontThresh;
         bool stopAtEnd = (ir.frontCenter > safeMargin);
-        if (!Navigator::moveForwardCell(SCAN_SPEED_FORWARD, stopAtEnd)) {
-            abortRunWithAlert();
-            return;
-        }
+        if (!Navigator::moveForwardCell(SCAN_SPEED_FORWARD, stopAtEnd)) { abortRunWithAlert(); return; }
         if (stopAtEnd) delay(40);
     }
+#endif
 }
 
 // ==============================================================================
-// MODE 3: SCAN MAZE (EKSPLORASI FLOODFILL HINGGA FINISH & SIMPAN DI MEMORY FLASH)
+// HELPER: SATU LANGKAH NAVIGASI SMOOTH TEPI-KE-TEPI (UNTUK SCAN / EXPLORE / RETURN)
+// Identik 1:1 dengan decideNextScanStepSmooth() pada Web Simulator:
+// - Masuk tepi sel B_in -> meluncur 45 mm -> baca IR on-the-fly -> update dinding
+// - Lurus: lanjut 135 mm tanpa rem (total 180 mm tak terputus)
+// - Belok 90°: busur slalom halus R=45 mm + exit 45 mm tanpa berhenti
+// - Jalan buntu 3 dinding: berhenti halus di tengah sel -> pivot 180° -> keluar 90 mm
+// ==============================================================================
+#if ENABLE_SMOOTH_SCAN
+static bool executeSmoothBoundaryMotion(Action next, float fwdSpeed, float turnSpeed) {
+    const float H = CELL_SIZE_MM * 0.5f;
+    const float R = SCAN_SLALOM_RADIUS_MM;
+
+    switch (next) {
+        case ACTION_FORWARD:
+            DBG_PRINTLN(F("FORWARD (SMOOTH)"));
+            if (!Navigator::sprintDistance(CELL_SIZE_MM - R, fwdSpeed, false)) {
+                return false;
+            }
+            Maze::applyAction(ACTION_FORWARD);
+            scanAtCellBoundary = true;
+            return true;
+
+        case ACTION_TURN_LEFT:
+        case ACTION_TURN_RIGHT: {
+            bool isLeft = (next == ACTION_TURN_LEFT);
+            DBG_PRINTLN(isLeft ? F("SLALOM LEFT 90 (SMOOTH)") : F("SLALOM RIGHT 90 (SMOOTH)"));
+            if (!Navigator::smoothCurveArc(isLeft, 90.0f, R, turnSpeed, false)) {
+                return false;
+            }
+            Maze::applyAction(next);
+            Sensors::update();
+            if (Sensors::hasWallFront()) {
+                Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
+                Maze::updateDistances();
+                Navigator::emergencyStop();
+                scanAtCellBoundary = false;
+                return true;
+            }
+            if (!Navigator::sprintDistance(R, fwdSpeed, false)) {
+                return false;
+            }
+            Maze::applyAction(ACTION_FORWARD);
+            scanAtCellBoundary = true;
+            return true;
+        }
+
+        case ACTION_TURN_AROUND:
+            DBG_PRINTLN(F("DEAD-END 180 -> EXIT (SMOOTH)"));
+            if (!Navigator::sprintDistance(H - R, fwdSpeed, true)) {
+                return false;
+            }
+            scanAtCellBoundary = false;
+            if (!Navigator::turn180(turnSpeed)) {
+                return false;
+            }
+            Maze::applyAction(ACTION_TURN_AROUND);
+            Sensors::flushFilter();
+            if (Sensors::hasWallFront()) {
+                Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
+                Maze::updateDistances();
+                return true;
+            }
+            if (!Navigator::sprintDistance(H, fwdSpeed, false)) {
+                return false;
+            }
+            Maze::applyAction(ACTION_FORWARD);
+            scanAtCellBoundary = true;
+            return true;
+
+        case ACTION_STOP_GOAL:
+        default:
+            Navigator::emergencyStop();
+            scanAtCellBoundary = false;
+            return false;
+    }
+}
+#endif
+
+// ==============================================================================
+// MODE 3: SCAN MAZE (3 FASE: GOAL -> EKSPLORASI 100% -> KEMBALI KE START)
 // ==============================================================================
 void runScanMazeStep() {
-    Sensors::update();
-    IMU::update();
-
     if (UI::checkEmergencyStop()) {
         abortRunWithAlert();
         return;
     }
 
-    // 1. FASE 1: Jika robot sedang menuju GOAL dan berhasil sampai di Finish
-    if (Maze::getTarget() == TARGET_GOAL && Maze::isAtGoal()) {
-        Navigator::emergencyStop();
+#if ENABLE_SMOOTH_SCAN
+    const float H = CELL_SIZE_MM * 0.5f;
+    const float R = SCAN_SLALOM_RADIUS_MM;
+    float fwdSpeed  = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_FORWARD : SCAN_SPEED_FORWARD;
+    float turnSpeed = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_TURN    : SCAN_SPEED_TURN;
 
-        // Petakan dinding sel Finish terlebih dahulu sebelum disimpan ke Flash
+    // 1. Jika robot masih berada di pusat sel (misal awal berangkat dari Start (0,0))
+    if (!scanAtCellBoundary) {
         Sensors::flushFilter();
-        Maze::updateWalls(Sensors::hasWallFront(), Sensors::hasWallLeft(), Sensors::hasWallRight());
+        IMU::update();
+        bool front = Sensors::hasWallFront();
+        bool left  = Sensors::hasWallLeft();
+        bool right = Sensors::hasWallRight();
+        Maze::updateWalls(front, left, right);
 
-        UI::blinkAll(3, 50);
-        Buzzer::beep(2000, 80);
-        delay(80);
-        Buzzer::beep(2500, 150);
-
-        uint32_t lapDuration = millis() - lapStartTime;
-        DBG_PRINTLN(F("\n=============================================="));
-        DBG_PRINTLN(F(">>> FINISH (GOAL) TERCAPAI! PETA DISIMPAN <<<"));
-        DBG_PRINT(F("WAKTU SCAN MENUJU GOAL: "));
-        DBG_PRINT((float)lapDuration / 1000.0f, 3);
-        DBG_PRINTLN(F(" detik"));
-        DBG_PRINTLN(F("Langsung memulai perjalanan kembali ke START (0,0)..."));
-        DBG_PRINTLN(F("=============================================="));
-
-        Maze::saveToFlash();
-        Maze::printMaze();
-
-        if (Display::isConnected()) {
-            Display::showLapResult(lapDuration, fastRunSpeedTier, true);
-            delay(800);
+        Action next = applySensorRealityGuard(Maze::getNextAction(), front, left, right);
+        if (next == ACTION_TURN_LEFT || next == ACTION_TURN_RIGHT || next == ACTION_TURN_AROUND) {
+            bool ok = (next == ACTION_TURN_LEFT)  ? Navigator::turn90(true, turnSpeed)
+                    : (next == ACTION_TURN_RIGHT) ? Navigator::turn90(false, turnSpeed)
+                                                  : Navigator::turn180(turnSpeed);
+            if (!ok) { abortRunWithAlert(); return; }
+            Maze::applyAction(next);
+            Sensors::flushFilter();
+            if (Sensors::hasWallFront()) {
+                Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
+                Maze::updateDistances();
+                return;
+            }
+        } else if (next == ACTION_STOP_GOAL) {
+            abortRunWithAlert();
+            return;
         }
 
-        // Beralih target Floodfill ke Start (0,0)
-        Maze::setTarget(TARGET_START);
-        lapStartTime = millis();
-        delay(200);
+        if (!Navigator::sprintDistance(H, fwdSpeed, false)) {
+            abortRunWithAlert();
+            return;
+        }
+        Maze::applyAction(ACTION_FORWARD);
+        scanAtCellBoundary = true;
         return;
     }
 
-    // 2. FASE 2: Jika robot sedang kembali ke START dan telah sampai di sel (0,0)
+    // 2. Robot baru melewati tepi sel B_in: meluncur 45 mm tanpa berhenti -> scan IR on-the-fly
+    if (!Navigator::sprintDistance(R, fwdSpeed, false)) {
+        abortRunWithAlert();
+        return;
+    }
+
+    Sensors::update();
+    IMU::update();
+    bool front = Sensors::hasWallFront();
+    bool left  = Sensors::hasWallLeft();
+    bool right = Sensors::hasWallRight();
+    Maze::updateWalls(front, left, right);
+
+    // FASE 1 -> FASE 2 (atau langsung FASE 3) TANPA BERHENTI & TANPA FLASH ERASE MID-GLIDE!
+    // (Erase Flash STM32F4 men-stall CPU ~500-1000ms, jadi penyimpanan Flash dilakukan
+    // dengan aman setelah robot berhenti penuh di Start (0,0) saat Fase 3 selesai.)
+    if (Maze::getTarget() == TARGET_GOAL && Maze::isAtGoal()) {
+        uint32_t lapDuration = millis() - lapStartTime;
+        (void)lapDuration;
+        DBG_PRINTLN(F("\n>>> FASE 1 GOAL TERCAPAI! Lanjut mulus FASE 2: Eksplorasi seluruh labirin... <<<"));
+        DBG_PRINT(F("Waktu Scan ke Goal: "));
+        DBG_PRINT((float)lapDuration / 1000.0f, 3);
+        DBG_PRINTLN(F(" detik"));
+
+        Maze::setTarget(TARGET_EXPLORE);
+        if (Maze::isExplorationComplete()) {
+            DBG_PRINTLN(F("Seluruh labirin sudah terpetakan 100%! Langsung FASE 3: Kembali ke START (0,0)..."));
+            Maze::setTarget(TARGET_START);
+        }
+        lapStartTime = millis();
+    }
+
+    // FASE 2 -> FASE 3 TANPA BERHENTI!
+    if (Maze::getTarget() == TARGET_EXPLORE && Maze::isExplorationComplete()) {
+        uint32_t exploreDuration = millis() - lapStartTime;
+        (void)exploreDuration;
+        DBG_PRINTLN(F("\n>>> FASE 2 EKSPLORASI 100% SELESAI! Beralih mulus ke FASE 3: Kembali ke START (0,0)... <<<"));
+        DBG_PRINT(F("Sel Terpetakan: "));
+        DBG_PRINT(Maze::getVisitedCount());
+        DBG_PRINT(F(" / "));
+        DBG_PRINTLN(MAZE_WIDTH * MAZE_HEIGHT);
+
+        Maze::setTarget(TARGET_START);
+        lapStartTime = millis();
+    }
+
+    // FASE 3 SELESAI: Tiba di START (0,0) -> deselerasi halus ke pusat sel -> orientasi Utara -> simpan Flash
     if (Maze::getTarget() == TARGET_START && Maze::isAtStart()) {
+        if (!Navigator::sprintDistance(H - R, RETURN_SPEED_FORWARD, true)) {
+            abortRunWithAlert();
+            return;
+        }
+        scanAtCellBoundary = false;
         Navigator::emergencyStop();
 
-        // Putar robot menghadap UTARA (DIR_NORTH) agar siap di kotak start
         Direction h = Maze::getHeading();
         bool orientOk = true;
-        if (h == DIR_SOUTH) {
-            orientOk = Navigator::turn180(RETURN_SPEED_TURN);
-        } else if (h == DIR_WEST) {
-            orientOk = Navigator::turn90(false, RETURN_SPEED_TURN); // Belok kanan menghadap Utara
-        } else if (h == DIR_EAST) {
-            orientOk = Navigator::turn90(true, RETURN_SPEED_TURN);  // Belok kiri menghadap Utara
-        }
+        if (h == DIR_SOUTH)     orientOk = Navigator::turn180(RETURN_SPEED_TURN);
+        else if (h == DIR_WEST) orientOk = Navigator::turn90(false, RETURN_SPEED_TURN);
+        else if (h == DIR_EAST) orientOk = Navigator::turn90(true, RETURN_SPEED_TURN);
         if (!orientOk) {
             abortRunWithAlert();
             return;
         }
         Maze::setPosition(0, 0, DIR_NORTH);
+        Navigator::emergencyStop();
 
         uint32_t lapDuration = millis() - lapStartTime;
         UI::blinkAll(6, 60);
@@ -405,9 +586,7 @@ void runScanMazeStep() {
         DBG_PRINT(F("TOTAL WAKTU PULANG KE START: "));
         DBG_PRINT((float)lapDuration / 1000.0f, 3);
         DBG_PRINTLN(F(" detik"));
-        DBG_PRINTLN(F("Orientasi telah disetel menghadap UTARA."));
-        DBG_PRINTLN(F("Peta labirin lengkap telah disimpan ke Flash Memory."));
-        DBG_PRINTLN(F("Sekarang robot SIAP MENJALANKAN MODE 4 (FAST RUN)!"));
+        DBG_PRINTLN(F("Peta labirin 100% disimpan ke Flash. Auto-pilih MODE 4 (FAST RUN SLALOM)!"));
         DBG_PRINTLN(F("========================================================"));
 
         Maze::saveToFlash();
@@ -415,12 +594,11 @@ void runScanMazeStep() {
 
         if (Display::isConnected()) {
             Display::showLapResult(lapDuration, fastRunSpeedTier, false);
-            delay(2000);
+            delay(1800);
         }
 
-        // Reset target kembali ke GOAL untuk siklus berikutnya
         Maze::setTarget(TARGET_GOAL);
-        selectedMenuMode = MODE_FAST_RUN; // Otomatis siap MODE 4 (Fast Run) untuk start berikutnya!
+        selectedMenuMode = MODE_FAST_RUN;
         running = false;
         if (Display::isConnected()) {
             Display::showMenu(selectedMenuMode, false, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
@@ -428,22 +606,12 @@ void runScanMazeStep() {
         return;
     }
 
-    // 3. Baca sensor IR dan simpan dinding yang terdeteksi
-    Sensors::update();
-    IMU::update();
-    bool front = Sensors::hasWallFront();
-    bool left  = Sensors::hasWallLeft();
-    bool right = Sensors::hasWallRight();
-    Maze::updateWalls(front, left, right);
+    // Perbarui kecepatan sesuai fase terkini
+    fwdSpeed  = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_FORWARD : SCAN_SPEED_FORWARD;
+    turnSpeed = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_TURN    : SCAN_SPEED_TURN;
 
-    // 4. Tentukan langkah optimal dari State-Space Floodfill + Sensor Guard
-    Action next = Maze::getNextAction();
-    next = applySensorRealityGuard(next, front, left, right);
+    Action next = applySensorRealityGuard(Maze::getNextAction(), front, left, right);
 
-    float fwdSpeed  = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_FORWARD : SCAN_SPEED_FORWARD;
-    float turnSpeed = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_TURN : SCAN_SPEED_TURN;
-
-    // Kurangi frekuensi display update agar tidak membebani I2C bus (tiap ~500ms saja)
     static uint32_t lastScanDisplayUpdate = 0;
     if (Display::isConnected() && (millis() - lastScanDisplayUpdate > 500)) {
         lastScanDisplayUpdate = millis();
@@ -456,111 +624,140 @@ void runScanMazeStep() {
     DBG_PRINT(Maze::getY());
     DBG_PRINT(F(") Dir: "));
     DBG_PRINT(Maze::getHeading());
-    DBG_PRINT(Maze::getTarget() == TARGET_START ? F(" [RETURN->START] Action: ") : F(" [SCAN->GOAL] Action: "));
+    if (Maze::getTarget() == TARGET_START)        DBG_PRINT(F(" [RETURN] "));
+    else if (Maze::getTarget() == TARGET_EXPLORE) DBG_PRINT(F(" [EXPLORE] "));
+    else                                          DBG_PRINT(F(" [SCAN] "));
 
-    switch (next) {
-        case ACTION_FORWARD: {
-            DBG_PRINTLN(F("FORWARD"));
-            bool stopAtEnd = !(left && right && !front && canCruiseThroughNextCell(Maze::getHeading()));
-            if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) {
-                abortRunWithAlert();
-                return;
-            }
-            Maze::applyAction(ACTION_FORWARD);
-            break;
-        }
-
-        case ACTION_TURN_LEFT: {
-            DBG_PRINTLN(F("TURN LEFT 90 -> FORWARD"));
-            if (!Navigator::turn90(true, turnSpeed)) {
-                abortRunWithAlert();
-                return;
-            }
-            Maze::applyAction(ACTION_TURN_LEFT);
-            Direction newH = Maze::getHeading();
-            if (Sensors::hasWallFront()) {
-                // Dinding tak terduga di depan setelah berbelok: catat ke peta, jangan maju!
-                Maze::setWall(Maze::getX(), Maze::getY(), newH);
-                Maze::updateDistances();
-                break;
-            }
-            bool stopAtEnd = !canCruiseThroughNextCell(newH);
-            if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) {
-                abortRunWithAlert();
-                return;
-            }
-            Maze::applyAction(ACTION_FORWARD);
-            break;
-        }
-
-        case ACTION_TURN_RIGHT: {
-            DBG_PRINTLN(F("TURN RIGHT 90 -> FORWARD"));
-            if (!Navigator::turn90(false, turnSpeed)) {
-                abortRunWithAlert();
-                return;
-            }
-            Maze::applyAction(ACTION_TURN_RIGHT);
-            Direction newH = Maze::getHeading();
-            if (Sensors::hasWallFront()) {
-                Maze::setWall(Maze::getX(), Maze::getY(), newH);
-                Maze::updateDistances();
-                break;
-            }
-            bool stopAtEnd = !canCruiseThroughNextCell(newH);
-            if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) {
-                abortRunWithAlert();
-                return;
-            }
-            Maze::applyAction(ACTION_FORWARD);
-            break;
-        }
-
-        case ACTION_TURN_AROUND: {
-            DBG_PRINTLN(F("TURN 180 -> FORWARD"));
-            if (!Navigator::turn180(turnSpeed)) {
-                abortRunWithAlert();
-                return;
-            }
-            Maze::applyAction(ACTION_TURN_AROUND);
-            Direction newH = Maze::getHeading();
-            if (Sensors::hasWallFront()) {
-                Maze::setWall(Maze::getX(), Maze::getY(), newH);
-                Maze::updateDistances();
-                break;
-            }
-            bool stopAtEnd = !canCruiseThroughNextCell(newH);
-            if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) {
-                abortRunWithAlert();
-                return;
-            }
-            Maze::applyAction(ACTION_FORWARD);
-            break;
-        }
-
-        case ACTION_STOP_GOAL:
-            Navigator::emergencyStop();
-            running = false;
-            break;
+    if (!executeSmoothBoundaryMotion(next, fwdSpeed, turnSpeed)) {
+        abortRunWithAlert();
+        return;
     }
 
     if (UI::checkEmergencyStop()) {
         abortRunWithAlert();
         return;
     }
+#else
+    // Mode Scan Diskrit Klasik (fallback jika ENABLE_SMOOTH_SCAN == false)
+    Sensors::update();
+    IMU::update();
+
+    if (Maze::getTarget() == TARGET_GOAL && Maze::isAtGoal()) {
+        Navigator::emergencyStop();
+        Sensors::flushFilter();
+        Maze::updateWalls(Sensors::hasWallFront(), Sensors::hasWallLeft(), Sensors::hasWallRight());
+        UI::blinkAll(3, 50);
+        Buzzer::beep(2000, 80);
+        delay(80);
+        Buzzer::beep(2500, 150);
+        uint32_t lapDuration = millis() - lapStartTime;
+        Maze::saveToFlash();
+        if (Display::isConnected()) {
+            Display::showLapResult(lapDuration, fastRunSpeedTier, true);
+            delay(800);
+        }
+        Maze::setTarget(TARGET_EXPLORE);
+        if (Maze::isExplorationComplete()) {
+            Maze::setTarget(TARGET_START);
+        }
+        lapStartTime = millis();
+        delay(200);
+        return;
+    }
+
+    if (Maze::getTarget() == TARGET_START && Maze::isAtStart()) {
+        Navigator::emergencyStop();
+        Direction h = Maze::getHeading();
+        bool orientOk = true;
+        if (h == DIR_SOUTH)     orientOk = Navigator::turn180(RETURN_SPEED_TURN);
+        else if (h == DIR_WEST) orientOk = Navigator::turn90(false, RETURN_SPEED_TURN);
+        else if (h == DIR_EAST) orientOk = Navigator::turn90(true, RETURN_SPEED_TURN);
+        if (!orientOk) { abortRunWithAlert(); return; }
+        Maze::setPosition(0, 0, DIR_NORTH);
+        uint32_t lapDuration = millis() - lapStartTime;
+        UI::blinkAll(6, 60);
+        Buzzer::playVictory();
+        Maze::saveToFlash();
+        if (Display::isConnected()) {
+            Display::showLapResult(lapDuration, fastRunSpeedTier, false);
+            delay(1800);
+        }
+        Maze::setTarget(TARGET_GOAL);
+        selectedMenuMode = MODE_FAST_RUN;
+        running = false;
+        if (Display::isConnected()) {
+            Display::showMenu(selectedMenuMode, false, Battery::getVoltage(), Battery::getPercentage(), fastRunSpeedTier);
+        }
+        return;
+    }
+
+    bool front = Sensors::hasWallFront();
+    bool left  = Sensors::hasWallLeft();
+    bool right = Sensors::hasWallRight();
+    Maze::updateWalls(front, left, right);
+
+    if (Maze::getTarget() == TARGET_EXPLORE && Maze::isExplorationComplete()) {
+        Navigator::emergencyStop();
+        Maze::saveToFlash();
+        Maze::setTarget(TARGET_START);
+        lapStartTime = millis();
+        delay(200);
+        return;
+    }
+
+    Action next = applySensorRealityGuard(Maze::getNextAction(), front, left, right);
+    float fwdSpeed  = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_FORWARD : SCAN_SPEED_FORWARD;
+    float turnSpeed = (Maze::getTarget() == TARGET_START) ? RETURN_SPEED_TURN    : SCAN_SPEED_TURN;
+
+    switch (next) {
+        case ACTION_FORWARD: {
+            bool stopAtEnd = !(!front && canCruiseThroughNextCell(Maze::getHeading()));
+            if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) { abortRunWithAlert(); return; }
+            Maze::applyAction(ACTION_FORWARD);
+            break;
+        }
+        case ACTION_TURN_LEFT:
+        case ACTION_TURN_RIGHT:
+        case ACTION_TURN_AROUND: {
+            bool ok = (next == ACTION_TURN_LEFT)  ? Navigator::turn90(true, turnSpeed)
+                    : (next == ACTION_TURN_RIGHT) ? Navigator::turn90(false, turnSpeed)
+                                                  : Navigator::turn180(turnSpeed);
+            if (!ok) { abortRunWithAlert(); return; }
+            Maze::applyAction(next);
+            Direction newH = Maze::getHeading();
+            if (Sensors::hasWallFront()) {
+                Maze::setWall(Maze::getX(), Maze::getY(), newH);
+                Maze::updateDistances();
+                break;
+            }
+            bool stopAtEnd = !canCruiseThroughNextCell(newH);
+            if (!Navigator::moveForwardCell(fwdSpeed, stopAtEnd)) { abortRunWithAlert(); return; }
+            Maze::applyAction(ACTION_FORWARD);
+            break;
+        }
+        case ACTION_STOP_GOAL:
+            Navigator::emergencyStop();
+            running = false;
+            break;
+    }
+#endif
 }
 
 // ==============================================================================
-// MODE 4: FAST RUN (JALUR TERCEPAT: SPRINT MULTI-SEL & PIVOT 90° PRESISI)
+// MODE 4: FAST RUN (SLALOM MENGULAR 90°/180° & DIAGONAL 45° -> KEMBALI KE START)
 // ==============================================================================
 void runFastRun() {
     DBG_PRINTLN(F("\n=============================================="));
-    DBG_PRINTLN(F(">>> STARTING FAST RUN (JALUR TERCEPAT) <<<"));
-    DBG_PRINTLN(F("Menggunakan kompresi sprint lurus & pivot 90 presisi"));
+#if ENABLE_SLALOM_FAST_RUN
+    DBG_PRINTLN(F(">>> STARTING FAST RUN [SLALOM MENGULAR 45/90/180] <<<"));
+#else
+    DBG_PRINTLN(F(">>> STARTING FAST RUN [ORTOGONAL KLASIK] <<<"));
+#endif
     DBG_PRINT(F("Speed Tier Aktif: "));
     DBG_PRINT(fastRunSpeedTier);
-    if (fastRunSpeedTier == SPEED_TIER_SAFE) DBG_PRINTLN(F(" [TIER 1: SAFE]"));
+    if (fastRunSpeedTier == SPEED_TIER_SAFE)            DBG_PRINTLN(F(" [TIER 1: SAFE]"));
     else if (fastRunSpeedTier == SPEED_TIER_AGGRESSIVE) DBG_PRINTLN(F(" [TIER 2: AGGR]"));
-    else if (fastRunSpeedTier == SPEED_TIER_INSANE) DBG_PRINTLN(F(" [TIER 3: INSANE]"));
+    else if (fastRunSpeedTier == SPEED_TIER_INSANE)     DBG_PRINTLN(F(" [TIER 3: INSANE]"));
     DBG_PRINTLN(F("=============================================="));
 
     if (!Maze::isMapped()) {
@@ -589,13 +786,17 @@ void runFastRun() {
     }
 
     Maze::setTarget(TARGET_GOAL);
-    Maze::updateDistances();
     Maze::resetPosition();
     IMU::resetYaw();
+    scanAtCellBoundary = false;
 
-    static constexpr uint8_t MAX_PATH_STEPS = 128;
-    PathStep path[MAX_PATH_STEPS];
+    static constexpr uint8_t MAX_PATH_STEPS = 250;
+    static PathStep path[MAX_PATH_STEPS];
+#if ENABLE_SLALOM_FAST_RUN
+    uint8_t totalSteps = Maze::generateSlalomPath(path, MAX_PATH_STEPS);
+#else
     uint8_t totalSteps = Maze::generateFastestPath(path, MAX_PATH_STEPS);
+#endif
 
     if (totalSteps == 0) {
         DBG_PRINTLN(F("[ERROR] Jalur valid menuju Goal tidak ditemukan pada peta saat ini!"));
@@ -606,167 +807,107 @@ void runFastRun() {
     DBG_PRINT(F("Total Langkah Jalur Tercepat: "));
     DBG_PRINTLN(totalSteps);
 
-    for (uint8_t s = 0; s < totalSteps; s++) {
-        DBG_PRINT(F(" [Langkah "));
-        DBG_PRINT(s + 1);
-        DBG_PRINT(F("]: "));
-        switch (path[s].cmd) {
-            case CMD_SPRINT:
-                DBG_PRINT(F("SPRINT "));
-                DBG_PRINT(path[s].cellCount);
-                DBG_PRINTLN(F(" sel"));
-                break;
-            case CMD_CURVE_LEFT:
-                DBG_PRINTLN(F("PIVOT BELOK KIRI 90"));
-                break;
-            case CMD_CURVE_RIGHT:
-                DBG_PRINTLN(F("PIVOT BELOK KANAN 90"));
-                break;
-            case CMD_PIVOT_180:
-                DBG_PRINTLN(F("PIVOT 180"));
-                break;
-            case CMD_DIAG_ENTER_LEFT:
-                DBG_PRINTLN(F("DIAG ENTER LEFT 45"));
-                break;
-            case CMD_DIAG_ENTER_RIGHT:
-                DBG_PRINTLN(F("DIAG ENTER RIGHT 45"));
-                break;
-            case CMD_DIAG_SPRINT:
-                DBG_PRINT(F("DIAG SPRINT "));
-                DBG_PRINT(path[s].cellCount);
-                DBG_PRINTLN(F(" step"));
-                break;
-            case CMD_DIAG_EXIT_LEFT:
-                DBG_PRINTLN(F("DIAG EXIT LEFT 45"));
-                break;
-            case CMD_DIAG_EXIT_RIGHT:
-                DBG_PRINTLN(F("DIAG EXIT RIGHT 45"));
-                break;
-            case CMD_FINISH:
-                DBG_PRINTLN(F("FINISH / GOAL"));
-                break;
-        }
-    }
-
     for (uint8_t i = 0; i < totalSteps; i++) {
         if (!running) break;
 
+        const PathStep& st = path[i];
+        bool isLastMove = ((i + 1) < totalSteps && path[i + 1].cmd == CMD_FINISH);
+
         if (Display::isConnected()) {
-            Display::showFastRunStep(i, totalSteps, path[i].cmd, path[i].cellCount);
+            Display::showFastRunStep(i, totalSteps, st.cmd, st.cellCount);
         }
 
-        switch (path[i].cmd) {
-            case CMD_SPRINT: {
+        bool stepOk = true;
+        switch (st.cmd) {
+            case CMD_SPRINT:
                 DBG_PRINT(F("Step "));
                 DBG_PRINT(i + 1);
                 DBG_PRINT(F(": SPRINT "));
-                DBG_PRINT(path[i].cellCount);
-                DBG_PRINTLN(F(" cells"));
-                if (!Navigator::sprintDistance(path[i].cellCount * CELL_SIZE_MM, sprintSpd, true)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                int16_t nx = (int16_t)Maze::getX() + ((int16_t)path[i].cellCount * DIR_DX[Maze::getHeading()]);
-                int16_t ny = (int16_t)Maze::getY() + ((int16_t)path[i].cellCount * DIR_DY[Maze::getHeading()]);
-                if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT) {
-                    Maze::setPosition((uint8_t)nx, (uint8_t)ny, Maze::getHeading());
-                }
+                DBG_PRINT(st.distanceMm, 1);
+                DBG_PRINTLN(F(" mm"));
+                stepOk = Navigator::sprintDistance(
+                    st.distanceMm,
+                    sprintSpd,
+                    isLastMove || !ENABLE_SLALOM_FAST_RUN
+                );
                 break;
-            }
 
-            case CMD_CURVE_LEFT: {
+            case CMD_CURVE_LEFT:
                 DBG_PRINT(F("Step "));
                 DBG_PRINT(i + 1);
-                DBG_PRINTLN(F(": BELOK PIVOT KIRI 90 DERAJAT"));
-                if (!Navigator::turn90(true, curveSpd)) {
-                    abortRunWithAlert();
-                    return;
+                DBG_PRINTLN(st.pivotOnly ? F(": PIVOT KIRI 90") : F(": SLALOM KIRI 90"));
+                if (st.pivotOnly || !ENABLE_SLALOM_FAST_RUN) {
+                    stepOk = Navigator::turn90(true, curveSpd);
+                } else {
+                    float r = (st.radiusMm > 1.0f) ? st.radiusMm : CURVE_TURN_RADIUS_MM;
+                    stepOk = Navigator::smoothCurveArc(true, 90.0f, r, curveSpd, false);
                 }
-                Direction newH = (Direction)(((uint8_t)Maze::getHeading() + 3) & 3);
-                Maze::setPosition(Maze::getX(), Maze::getY(), newH);
                 break;
-            }
 
-            case CMD_CURVE_RIGHT: {
+            case CMD_CURVE_RIGHT:
                 DBG_PRINT(F("Step "));
                 DBG_PRINT(i + 1);
-                DBG_PRINTLN(F(": BELOK PIVOT KANAN 90 DERAJAT"));
-                if (!Navigator::turn90(false, curveSpd)) {
-                    abortRunWithAlert();
-                    return;
+                DBG_PRINTLN(st.pivotOnly ? F(": PIVOT KANAN 90") : F(": SLALOM KANAN 90"));
+                if (st.pivotOnly || !ENABLE_SLALOM_FAST_RUN) {
+                    stepOk = Navigator::turn90(false, curveSpd);
+                } else {
+                    float r = (st.radiusMm > 1.0f) ? st.radiusMm : CURVE_TURN_RADIUS_MM;
+                    stepOk = Navigator::smoothCurveArc(false, 90.0f, r, curveSpd, false);
                 }
-                Direction newH = (Direction)(((uint8_t)Maze::getHeading() + 1) & 3);
-                Maze::setPosition(Maze::getX(), Maze::getY(), newH);
+                break;
+
+            case CMD_UTURN_LEFT:
+            case CMD_UTURN_RIGHT: {
+                bool isLeft = (st.cmd == CMD_UTURN_LEFT);
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINTLN(isLeft ? F(": U-TURN SLALOM 180 KIRI") : F(": U-TURN SLALOM 180 KANAN"));
+                float r = (st.radiusMm > 1.0f) ? st.radiusMm : CURVE_TURN_RADIUS_MM;
+                stepOk = Navigator::smoothCurveArc(isLeft, 180.0f, r, curveSpd, false);
                 break;
             }
 
             case CMD_DIAG_ENTER_LEFT:
+            case CMD_DIAG_ENTER_RIGHT: {
+                bool isLeft = (st.cmd == CMD_DIAG_ENTER_LEFT);
                 DBG_PRINT(F("Step "));
                 DBG_PRINT(i + 1);
-                DBG_PRINTLN(F(": DIAG ENTER LEFT (Smooth 45 Curve Left)"));
-                if (!Navigator::smoothCurveTurn45(true, diagCurveSpd)) {
-                    abortRunWithAlert();
-                    return;
-                }
+                DBG_PRINTLN(isLeft ? F(": DIAG ENTER 45 KIRI") : F(": DIAG ENTER 45 KANAN"));
+                float r = (st.radiusMm > 1.0f) ? st.radiusMm : DIAG_CURVE_RADIUS_MM;
+                stepOk = Navigator::smoothCurveArc(isLeft, 45.0f, r, diagCurveSpd, false);
                 break;
-
-            case CMD_DIAG_ENTER_RIGHT:
-                DBG_PRINT(F("Step "));
-                DBG_PRINT(i + 1);
-                DBG_PRINTLN(F(": DIAG ENTER RIGHT (Smooth 45 Curve Right)"));
-                if (!Navigator::smoothCurveTurn45(false, diagCurveSpd)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                break;
+            }
 
             case CMD_DIAG_SPRINT:
                 DBG_PRINT(F("Step "));
                 DBG_PRINT(i + 1);
                 DBG_PRINT(F(": DIAG SPRINT "));
-                DBG_PRINT(path[i].cellCount);
-                DBG_PRINTLN(F(" diagonal steps (Post Balancing)"));
-                if (!Navigator::sprintDiagonal(path[i].cellCount, diagSprintSpd)) {
-                    abortRunWithAlert();
-                    return;
-                }
+                DBG_PRINT(st.distanceMm, 1);
+                DBG_PRINTLN(F(" mm"));
+                stepOk = Navigator::sprintDiagonalDistance(st.distanceMm, diagSprintSpd, false);
                 break;
 
             case CMD_DIAG_EXIT_LEFT:
+            case CMD_DIAG_EXIT_RIGHT: {
+                bool isLeft = (st.cmd == CMD_DIAG_EXIT_LEFT);
                 DBG_PRINT(F("Step "));
                 DBG_PRINT(i + 1);
-                DBG_PRINTLN(F(": DIAG EXIT LEFT (Smooth 45 Curve Left)"));
-                if (!Navigator::smoothCurveTurn45(true, diagCurveSpd)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                break;
-
-            case CMD_DIAG_EXIT_RIGHT:
-                DBG_PRINT(F("Step "));
-                DBG_PRINT(i + 1);
-                DBG_PRINTLN(F(": DIAG EXIT RIGHT (Smooth 45 Curve Right)"));
-                if (!Navigator::smoothCurveTurn45(false, diagCurveSpd)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                break;
-
-            case CMD_PIVOT_180: {
-                DBG_PRINT(F("Step "));
-                DBG_PRINT(i + 1);
-                DBG_PRINTLN(F(": PIVOT 180"));
-                if (!Navigator::turn180(curveSpd)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                Direction newH = (Direction)(((uint8_t)Maze::getHeading() + 2) & 3);
-                Maze::setPosition(Maze::getX(), Maze::getY(), newH);
+                DBG_PRINTLN(isLeft ? F(": DIAG EXIT 45 KIRI") : F(": DIAG EXIT 45 KANAN"));
+                float r = (st.radiusMm > 1.0f) ? st.radiusMm : DIAG_CURVE_RADIUS_MM;
+                stepOk = Navigator::smoothCurveArc(isLeft, 45.0f, r, diagCurveSpd, false);
                 break;
             }
 
+            case CMD_PIVOT_180:
+                DBG_PRINT(F("Step "));
+                DBG_PRINT(i + 1);
+                DBG_PRINTLN(F(": PIVOT 180"));
+                stepOk = Navigator::turn180(curveSpd);
+                break;
+
             case CMD_FINISH: {
                 uint32_t lapDuration = millis() - lapStartTime;
+                Maze::setPosition(st.targetX, st.targetY, st.targetHeading);
                 DBG_PRINTLN(F("\n>>> FINISH! GOAL TERCAPAI DENGAN WAKTU TERCEPAT! <<<"));
                 DBG_PRINT(F("STOPWATCH LAP TIME: "));
                 DBG_PRINT((float)lapDuration / 1000.0f, 3);
@@ -778,11 +919,11 @@ void runFastRun() {
 
                 if (Display::isConnected()) {
                     Display::showLapResult(lapDuration, fastRunSpeedTier, true);
-                    delay(800);
+                    delay(650);
                 }
 
-                DBG_PRINTLN(F("Langsung kembali ke Start (0,0)..."));
-                delay(300);
+                DBG_PRINTLN(F("Kembali ke Start (0,0) dengan kecepatan standar..."));
+                delay(250);
 
                 returnToStartCalmly();
                 running = false;
@@ -792,6 +933,12 @@ void runFastRun() {
                 return;
             }
         }
+
+        if (!stepOk) {
+            abortRunWithAlert();
+            return;
+        }
+        Maze::setPosition(st.targetX, st.targetY, st.targetHeading);
     }
 
     Navigator::emergencyStop();
@@ -802,28 +949,112 @@ void runFastRun() {
 }
 
 // ==============================================================================
-// RETURN TO START CALMLY (KEMBALI KE KOTAK (0,0) DENGAN KECEPATAN RETURN_SPEED)
+// RETURN TO START CALMLY (KEMBALI KE START (0,0) SMOOTH KECEPATAN STANDAR)
+// Dipanggil otomatis setelah Mode 4 (Fast Run / Sprint) mencapai Goal.
+// Memakai kecepatan standar (RETURN_SPEED_FORWARD = 175 PWM) dan gerak mulus
+// tepi-ke-tepi identik dengan Web Simulator (tanpa berhenti sel-per-sel).
 // ==============================================================================
 void returnToStartCalmly() {
     DBG_PRINTLN(F("\n=============================================="));
-    DBG_PRINTLN(F(">>> MEMULAI PERJALANAN KEMBALI KE START (0,0) <<<"));
-    DBG_PRINT(F("Kecepatan Return: "));
+    DBG_PRINTLN(F(">>> KEMBALI KE START (0,0) - KECEPATAN STANDAR <<<"));
+    DBG_PRINT(F("Kecepatan Standar: "));
     DBG_PRINT((int)RETURN_SPEED_FORWARD);
     DBG_PRINTLN(F(" PWM"));
     DBG_PRINTLN(F("=============================================="));
 
     Maze::setTarget(TARGET_START);
+    scanAtCellBoundary = false;
 
-    while (running && !Maze::isAtStart()) {
+#if ENABLE_SMOOTH_SCAN
+    const float H = CELL_SIZE_MM * 0.5f;
+    const float R = SCAN_SLALOM_RADIUS_MM;
+
+    while (running && (!Maze::isAtStart() || scanAtCellBoundary)) {
         if (UI::checkEmergencyStop()) {
             abortRunWithAlert();
             return;
         }
 
+        if (!scanAtCellBoundary) {
+            Sensors::flushFilter();
+            IMU::update();
+            bool front = Sensors::hasWallFront();
+            bool left  = Sensors::hasWallLeft();
+            bool right = Sensors::hasWallRight();
+            Maze::updateWalls(front, left, right);
+
+            Action next = Maze::getNextAction();
+            if (next == ACTION_STOP_GOAL) break;
+            next = applySensorRealityGuard(next, front, left, right);
+
+            if (next == ACTION_TURN_LEFT || next == ACTION_TURN_RIGHT || next == ACTION_TURN_AROUND) {
+                bool ok = (next == ACTION_TURN_LEFT)  ? Navigator::turn90(true, RETURN_SPEED_TURN)
+                        : (next == ACTION_TURN_RIGHT) ? Navigator::turn90(false, RETURN_SPEED_TURN)
+                                                      : Navigator::turn180(RETURN_SPEED_TURN);
+                if (!ok) { abortRunWithAlert(); return; }
+                Maze::applyAction(next);
+                Sensors::flushFilter();
+                if (Sensors::hasWallFront()) {
+                    Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
+                    Maze::updateDistances();
+                    continue;
+                }
+            }
+
+            if (!Navigator::sprintDistance(H, RETURN_SPEED_FORWARD, false)) {
+                abortRunWithAlert();
+                return;
+            }
+            Maze::applyAction(ACTION_FORWARD);
+            scanAtCellBoundary = true;
+            continue;
+        }
+
+        // Meluncur 45 mm masuk sel -> baca IR on-the-fly
+        if (!Navigator::sprintDistance(R, RETURN_SPEED_FORWARD, false)) {
+            abortRunWithAlert();
+            return;
+        }
         Sensors::update();
         IMU::update();
+        bool front = Sensors::hasWallFront();
+        bool left  = Sensors::hasWallLeft();
+        bool right = Sensors::hasWallRight();
+        Maze::updateWalls(front, left, right);
 
-        // Update walls jika ada informasi baru
+        // Jika sudah masuk sel Start (0,0), deselerasi halus ke pusat sel
+        if (Maze::isAtStart()) {
+            if (!Navigator::sprintDistance(H - R, RETURN_SPEED_FORWARD, true)) {
+                abortRunWithAlert();
+                return;
+            }
+            scanAtCellBoundary = false;
+            break;
+        }
+
+        Action next = Maze::getNextAction();
+        if (next == ACTION_STOP_GOAL) break;
+        next = applySensorRealityGuard(next, front, left, right);
+
+        static uint32_t lastRetDisplayUpdate = 0;
+        if (Display::isConnected() && (millis() - lastRetDisplayUpdate > 400)) {
+            lastRetDisplayUpdate = millis();
+            Display::showMazeStatus(Maze::getX(), Maze::getY(), Maze::getHeading(), next, false);
+        }
+
+        if (!executeSmoothBoundaryMotion(next, RETURN_SPEED_FORWARD, RETURN_SPEED_TURN)) {
+            abortRunWithAlert();
+            return;
+        }
+    }
+#else
+    while (running && !Maze::isAtStart()) {
+        if (UI::checkEmergencyStop()) {
+            abortRunWithAlert();
+            return;
+        }
+        Sensors::update();
+        IMU::update();
         bool front = Sensors::hasWallFront();
         bool left  = Sensors::hasWallLeft();
         bool right = Sensors::hasWallRight();
@@ -839,105 +1070,56 @@ void returnToStartCalmly() {
 
         switch (next) {
             case ACTION_FORWARD: {
-                bool stopAtEnd = !(left && right && !front && canCruiseThroughNextCell(Maze::getHeading()));
-                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, stopAtEnd)) {
-                    abortRunWithAlert();
-                    return;
-                }
+                bool stopAtEnd = !(!front && canCruiseThroughNextCell(Maze::getHeading()));
+                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, stopAtEnd)) { abortRunWithAlert(); return; }
                 Maze::applyAction(ACTION_FORWARD);
-                if (stopAtEnd) delay(30);
                 break;
             }
-            case ACTION_TURN_LEFT: {
-                if (!Navigator::turn90(true, RETURN_SPEED_TURN)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                Maze::applyAction(ACTION_TURN_LEFT);
-                delay(30);
-                if (Sensors::hasWallFront()) {
-                    Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
-                    Maze::updateDistances();
-                    break;
-                }
-                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, true)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                Maze::applyAction(ACTION_FORWARD);
-                delay(30);
-                break;
-            }
-            case ACTION_TURN_RIGHT: {
-                if (!Navigator::turn90(false, RETURN_SPEED_TURN)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                Maze::applyAction(ACTION_TURN_RIGHT);
-                delay(30);
-                if (Sensors::hasWallFront()) {
-                    Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
-                    Maze::updateDistances();
-                    break;
-                }
-                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, true)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                Maze::applyAction(ACTION_FORWARD);
-                delay(30);
-                break;
-            }
+            case ACTION_TURN_LEFT:
+            case ACTION_TURN_RIGHT:
             case ACTION_TURN_AROUND: {
-                if (!Navigator::turn180(RETURN_SPEED_TURN)) {
-                    abortRunWithAlert();
-                    return;
-                }
-                Maze::applyAction(ACTION_TURN_AROUND);
-                delay(30);
+                bool ok = (next == ACTION_TURN_LEFT)  ? Navigator::turn90(true, RETURN_SPEED_TURN)
+                        : (next == ACTION_TURN_RIGHT) ? Navigator::turn90(false, RETURN_SPEED_TURN)
+                                                      : Navigator::turn180(RETURN_SPEED_TURN);
+                if (!ok) { abortRunWithAlert(); return; }
+                Maze::applyAction(next);
                 if (Sensors::hasWallFront()) {
                     Maze::setWall(Maze::getX(), Maze::getY(), Maze::getHeading());
                     Maze::updateDistances();
                     break;
                 }
-                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, true)) {
-                    abortRunWithAlert();
-                    return;
-                }
+                bool stopAtEnd = !canCruiseThroughNextCell(Maze::getHeading());
+                if (!Navigator::moveForwardCell(RETURN_SPEED_FORWARD, stopAtEnd)) { abortRunWithAlert(); return; }
                 Maze::applyAction(ACTION_FORWARD);
-                delay(30);
                 break;
             }
             default:
                 break;
         }
     }
+#endif
 
-    // Jika dibatalkan atau belum tiba di (0,0), jangan orientasi / jangan simpan Flash
     if (!running || !Maze::isAtStart()) {
         Navigator::emergencyStop();
+        scanAtCellBoundary = false;
         return;
     }
 
     // Orientasikan robot menghadap UTARA saat tiba di kotak (0,0)
     Direction h = Maze::getHeading();
     bool orientOk = true;
-    if (h == DIR_SOUTH) {
-        orientOk = Navigator::turn180(RETURN_SPEED_TURN);
-    } else if (h == DIR_WEST) {
-        orientOk = Navigator::turn90(false, RETURN_SPEED_TURN);
-    } else if (h == DIR_EAST) {
-        orientOk = Navigator::turn90(true, RETURN_SPEED_TURN);
-    }
+    if (h == DIR_SOUTH)     orientOk = Navigator::turn180(RETURN_SPEED_TURN);
+    else if (h == DIR_WEST) orientOk = Navigator::turn90(false, RETURN_SPEED_TURN);
+    else if (h == DIR_EAST) orientOk = Navigator::turn90(true, RETURN_SPEED_TURN);
     if (!orientOk) {
         abortRunWithAlert();
         return;
     }
     Maze::setPosition(0, 0, DIR_NORTH);
+    scanAtCellBoundary = false;
 
     Navigator::emergencyStop();
     Buzzer::beep(2400, 250);
-    Maze::saveToFlash();
     Maze::setTarget(TARGET_GOAL);
 
     if (Display::isConnected()) {
@@ -1019,6 +1201,7 @@ void startSelectedMode() {
     }
 
     running = true;
+    scanAtCellBoundary = false;
     UI::resetEmergencyStop();
     Buzzer::playConfirm();
     DBG_PRINT(F("\n>>> STARTING MODE "));

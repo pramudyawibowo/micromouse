@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>STM32 Micromouse Web Simulator — State-Space Floodfill &amp; Hardware Bench</title>
+    <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+    <header class="topbar">
+        <div class="brand">
+            <div class="brand-icon">M</div>
+            <div>
+                <h1>STM32F411 Micromouse Simulator</h1>
+                <p class="subtitle">State-Space Turn-Aware Floodfill · 5× TCRT5000 Raycast · Virtual SSD1306 OLED &amp; Flash</p>
+            </div>
+        </div>
+
+        <div class="topbar-controls">
+            <div class="ctrl-group">
+                <label for="sel-grid">Grid</label>
+                <select id="sel-grid">
+                    <option value="4x4">4×4 Mini</option>
+                    <option value="6x6" selected>6×6 Default</option>
+                    <option value="8x8">8×8 Medium</option>
+                    <option value="16x16">16×16 IEEE</option>
+                </select>
+            </div>
+
+            <div class="ctrl-group">
+                <label for="sel-preset">Preset</label>
+                <select id="sel-preset">
+                    <option value="default_6x6" selected>Arena Uji 6×6</option>
+                    <option value="slalom_snake">Slalom Mengular (Zig-Zag)</option>
+                    <option value="competition">Kompetisi Standar</option>
+                    <option value="sprint_showcase">Koridor Sprint</option>
+                    <option value="spiral">Spiral Labirin</option>
+                    <option value="empty">Kosong (Custom)</option>
+                </select>
+            </div>
+
+            <button id="btn-random-maze" class="btn btn-secondary" title="Buat labirin acak baru yang dijamin solvable">Acak Labirin</button>
+            <button id="btn-clear-walls" class="btn btn-ghost" title="Hapus semua dinding interior">Kosongkan</button>
+
+            <label class="toggle-pill" title="Klik langsung pada garis dinding di arena untuk memasang/menghapus dinding">
+                <input type="checkbox" id="chk-edit-mode" />
+                <span>Edit Dinding</span>
+            </label>
+
+            <div class="divider"></div>
+
+            <button id="btn-pause" class="btn btn-secondary">Pause</button>
+            <button id="btn-step" class="btn btn-ghost" title="Jalankan 1 langkah gerak saja">Step</button>
+            <button id="btn-reset-robot" class="btn btn-ghost" title="Kembalikan robot ke Start (0,0)">Reset Pos</button>
+            <button id="btn-reset-memory" class="btn btn-danger-ghost" title="Hapus RAM & Virtual Flash">Reset Memori</button>
+
+            <div class="speed-box">
+                <label for="rng-speed">Speed</label>
+                <input type="range" id="rng-speed" min="0.5" max="8" step="0.5" value="1.5" />
+                <span id="lbl-speed">1.5×</span>
+            </div>
+        </div>
+    </header>
+
+    <main class="workspace">
+        <!-- LEFT / CENTER: INTERACTIVE ARENA & FAST RUN PATH -->
+        <section class="arena-column">
+            <div class="arena-toolbar">
+                <div class="overlay-toggles">
+                    <label class="chk-mini"><input type="checkbox" id="chk-fog" checked /> Fog of War</label>
+                    <label class="chk-mini"><input type="checkbox" id="chk-heatmap" checked /> Heatmap</label>
+                    <label class="chk-mini"><input type="checkbox" id="chk-flood-num" checked /> Nilai Floodfill</label>
+                    <label class="chk-mini"><input type="checkbox" id="chk-rays" checked /> Sinar IR (5×)</label>
+                    <label class="chk-mini"><input type="checkbox" id="chk-opt-path" checked /> Jalur Optimal</label>
+                    <label class="chk-mini"><input type="checkbox" id="chk-trails" checked /> Jejak Roda</label>
+                    <label class="chk-mini"><input type="checkbox" id="chk-oled-hud" checked /> LCD OLED</label>
+                    <label class="chk-mini" title="Scan smooth tanpa berhenti sel-per-sel + Fast Run Slalom Mengular 45°/90°"><input type="checkbox" id="chk-slalom" checked /> Slalom Mengular</label>
+                </div>
+                <div class="status-pills">
+                    <span id="badge-mode" class="badge badge-mode">3: SCAN &amp; SAVE</span>
+                    <span id="badge-tier" class="badge badge-tier">TIER 2: AGGR (220 PWM)</span>
+                    <span id="badge-status" class="badge badge-status">STANDBY</span>
+                </div>
+            </div>
+
+            <div class="arena-stage">
+                <canvas id="arena-canvas"></canvas>
+
+                <!-- FLOATING LIVE 0.96" SSD1306 OLED LCD HUD -->
+                <div id="oled-hud" class="oled-hud" title="Tampilan Live LCD OLED 0.96&quot; SSD1306 (128×64 I2C 0x3C)">
+                    <div class="oled-hud-bar">
+                        <div class="oled-hud-title">
+                            <span id="oled-hud-dot" class="oled-pwr-dot on"></span>
+                            <span>OLED 0.96&quot; SSD1306</span>
+                        </div>
+                        <button id="btn-oled-hud-close" class="oled-hud-close" title="Sembunyikan HUD OLED">×</button>
+                    </div>
+                    <div class="oled-hud-screen">
+                        <canvas id="oled-hud-canvas" width="256" height="128"></canvas>
+                    </div>
+                </div>
+
+                <div id="edit-hint" class="edit-hint">Mode Edit Aktif — Klik tepi antar sel untuk memasang/menghapus dinding fisik</div>
+            </div>
+
+            <div class="arena-footer">
+                <div class="legend">
+                    <span><i class="swatch sw-discovered"></i>Dinding Terpetakan</span>
+                    <span><i class="swatch sw-true"></i>Dinding Fisik</span>
+                    <span><i class="swatch sw-scan"></i>Jejak Scan</span>
+                    <span><i class="swatch sw-explore"></i>Jejak Explore All</span>
+                    <span><i class="swatch sw-return"></i>Jejak Return</span>
+                    <span><i class="swatch sw-fast"></i>Fast Run / Optimal</span>
+                </div>
+                <div class="path-queue-wrap">
+                    <span class="path-label">Antrian Fast Run:</span>
+                    <div id="fast-path-queue" class="path-pills">
+                        <span class="pill pill-empty">Belum ada jalur tersimpan — jalankan Mode 3 (Scan) terlebih dahulu</span>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- RIGHT: STM32 HARDWARE PANEL, TELEMETRY & SERIAL CLI -->
+        <aside class="bench-column">
+            <!-- 1. VIRTUAL HARDWARE MODULE (0.96" SSD1306 OLED PCB + LEDs + SW1-SW4) -->
+            <section class="panel hardware-panel">
+                <div class="panel-header">
+                    <h2>LCD OLED SSD1306 &amp; Hardware</h2>
+                    <label class="chk-mini">
+                        <input type="checkbox" id="chk-buzzer" checked /> Buzzer
+                    </label>
+                </div>
+
+                <!-- AUTHENTIC 0.96" I2C SSD1306 OLED PCB MODULE -->
+                <div class="oled-pcb">
+                    <div class="oled-pcb-top">
+                        <span class="pcb-hole"></span>
+                        <div class="oled-pins">
+                            <div class="oled-pin"><span class="pin-pad"></span><em>GND</em></div>
+                            <div class="oled-pin"><span class="pin-pad"></span><em>VCC</em></div>
+                            <div class="oled-pin"><span class="pin-pad"></span><em>SCL</em></div>
+                            <div class="oled-pin"><span class="pin-pad"></span><em>SDA</em></div>
+                        </div>
+                        <span class="pcb-hole"></span>
+                    </div>
+
+                    <div class="oled-glass-frame">
+                        <canvas id="oled-canvas" width="384" height="192"></canvas>
+                    </div>
+
+                    <div class="oled-pcb-bottom">
+                        <span class="pcb-hole"></span>
+                        <span id="oled-i2c-caption" class="oled-caption">0.96&quot; SSD1306 · 128×64 · I2C1 0x3C [OK]</span>
+                        <span class="pcb-hole"></span>
+                    </div>
+                </div>
+
+                <!-- OLED QUICK CONTROLS (COLOR THEME, LIVE VIEW, I2C POWER) -->
+                <div class="oled-toolbar">
+                    <div class="oled-seg" title="Warna layar modul OLED 0.96 inci">
+                        <button class="oled-chip is-active" data-oled-theme="dual" title="Dual-Color Kuning/Biru (SSD1306 Standar)">Y/B</button>
+                        <button class="oled-chip" data-oled-theme="cyan" title="Monokrom Cyan">Cyan</button>
+                        <button class="oled-chip" data-oled-theme="white" title="Monokrom Putih">White</button>
+                        <button class="oled-chip" data-oled-theme="green" title="Monokrom Hijau">Green</button>
+                    </div>
+                    <div class="oled-seg" title="Mode tampilan layar OLED">
+                        <button class="oled-chip is-active" data-oled-view="auto" title="Otomatis mengikuti layar firmware STM32">Auto</button>
+                        <button class="oled-chip" data-oled-view="map" title="Live Mini-Map Labirin di OLED">Map</button>
+                        <button class="oled-chip" data-oled-view="diag" title="Live Grafik 5× Sensor IR di OLED">IR</button>
+                    </div>
+                    <button id="btn-oled-power" class="oled-chip oled-pwr-btn is-on" title="Simulasikan koneksi/putus kabel I2C OLED">I2C ON</button>
+                </div>
+
+                <!-- COMPACT LED STRIP -->
+                <div class="led-strip">
+                    <div class="led-item">
+                        <span id="led-1" class="led led-green on"></span>
+                        <div>
+                            <strong>LED1</strong>
+                            <small>PA11 (L)</small>
+                        </div>
+                    </div>
+                    <div class="led-item">
+                        <span id="led-2" class="led led-amber on"></span>
+                        <div>
+                            <strong>LED2</strong>
+                            <small>PB3 (R)</small>
+                        </div>
+                    </div>
+                    <div class="led-item">
+                        <span id="led-pc13" class="led led-blue"></span>
+                        <div>
+                            <strong>PC13</strong>
+                            <small>Board (F)</small>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="sw-grid">
+                    <button id="btn-sw1" class="sw-btn">
+                        <span class="sw-key">SW1</span>
+                        <span class="sw-sub">MODE 1-5</span>
+                    </button>
+                    <button id="btn-sw2" class="sw-btn">
+                        <span class="sw-key">SW2</span>
+                        <span class="sw-sub">TIER / CAL</span>
+                    </button>
+                    <button id="btn-sw3" class="sw-btn sw-danger">
+                        <span class="sw-key">SW3</span>
+                        <span class="sw-sub">EMG BRAKE</span>
+                    </button>
+                    <button id="btn-sw4" class="sw-btn sw-primary">
+                        <span class="sw-key">SW4</span>
+                        <span class="sw-sub">START</span>
+                    </button>
+                </div>
+            </section>
+
+            <!-- 2. TELEMETRY, 5x IR SENSORS, ENVIRONMENT & FLASH -->
+            <section class="panel telemetry-panel">
+                <div class="panel-header">
+                    <h2>Telemetri &amp; 5× TCRT5000 IR</h2>
+                    <span class="thresh-meta">F:<strong id="lbl-thresh-f">650 ADC</strong> · S:<strong id="lbl-thresh-s">600 ADC</strong></span>
+                </div>
+
+                <div class="telemetry-grid">
+                    <div class="tel-card"><span>Posisi</span><strong id="tel-pos">(0, 0) N</strong></div>
+                    <div class="tel-card"><span>Gyro Yaw</span><strong id="tel-yaw">0.0°</strong></div>
+                    <div class="tel-card"><span>Motor PWM</span><strong id="tel-pwm">L:0 / R:0</strong></div>
+                    <div class="tel-card"><span>Odometer</span><strong id="tel-dist">0 mm</strong></div>
+                    <div class="tel-card"><span>Waktu Lap</span><strong id="tel-lap">0.00 s</strong></div>
+                    <div class="tel-card"><span>Cakupan</span><strong id="tel-cov">1/36 (3%)</strong></div>
+                </div>
+
+                <div class="ir-bars">
+                    <div class="ir-row"><span class="ir-lbl">L</span><div class="ir-track"><div id="bar-l" class="ir-fill"></div></div><code id="val-l">   0</code></div>
+                    <div class="ir-row"><span class="ir-lbl">FL</span><div class="ir-track"><div id="bar-fl" class="ir-fill"></div></div><code id="val-fl">   0</code></div>
+                    <div class="ir-row"><span class="ir-lbl">FC</span><div class="ir-track"><div id="bar-fc" class="ir-fill"></div></div><code id="val-fc">   0</code></div>
+                    <div class="ir-row"><span class="ir-lbl">FR</span><div class="ir-track"><div id="bar-fr" class="ir-fill"></div></div><code id="val-fr">   0</code></div>
+                    <div class="ir-row"><span class="ir-lbl">R</span><div class="ir-track"><div id="bar-r" class="ir-fill"></div></div><code id="val-r">   0</code></div>
+                </div>
+
+                <div class="env-sliders">
+                    <div class="slider-row">
+                        <label for="rng-battery">Baterai LiPo 1S</label>
+                        <input type="range" id="rng-battery" min="3.30" max="4.20" step="0.02" value="4.12" />
+                        <span id="lbl-battery" class="bat-badge">4.12V (91%)</span>
+                    </div>
+                    <div class="slider-row">
+                        <label for="rng-ambient">Cahaya Ambient</label>
+                        <input type="range" id="rng-ambient" min="50" max="500" step="10" value="140" />
+                        <span id="lbl-ambient" class="mono-sm">140 ADC</span>
+                    </div>
+                </div>
+
+                <div class="flash-bar">
+                    <div id="flash-status" class="flash-chip">EMPTY (SCAN REQUIRED)</div>
+                    <div class="flash-actions">
+                        <button id="btn-flash-save" class="btn btn-xs">Save Flash</button>
+                        <button id="btn-flash-load" class="btn btn-xs">Load Flash</button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 3. SERIAL MONITOR & CLI -->
+            <section class="panel serial-panel">
+                <div class="panel-header">
+                    <h2>Serial Monitor (115200 bps CLI)</h2>
+                    <button id="btn-serial-clear" class="btn btn-xs">Clear</button>
+                </div>
+                <div id="serial-output" class="serial-output" aria-live="polite"></div>
+                <form id="serial-form" class="serial-form">
+                    <input
+                        id="serial-input"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="Ketik: help, scan, fast, wall, diag, map, sim, tier1..3, stop"
+                    />
+                    <button type="submit" class="btn btn-primary btn-xs">Kirim</button>
+                </form>
+            </section>
+        </aside>
+    </main>
+
+    <script type="module" src="js/app.js"></script>
+</body>
+</html>

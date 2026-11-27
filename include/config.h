@@ -92,7 +92,13 @@
 #define ENCODER_TICKS_PER_REV  360.00f // Resolusi encoder kuadratur motor N20 per putaran roda (dapat disesuaikan)
 #define CELL_SIZE_MM           180.00f // Standar ukuran sel labirin IEEE Micromouse (180mm x 180mm)
 #define CELL_DIAGONAL_MM       254.56f // Jarak diagonal antar pusat sel (180mm * sqrt(2) = 254.56mm)
-#define CURVE_TURN_RADIUS_MM    90.00f // Radius belokan mengular (slalom curve) di pusat sel (90mm)
+#define CURVE_TURN_RADIUS_MM    90.00f // Radius belokan mengular (slalom curve) Fast Run 90°/180° (90mm)
+#define SCAN_SLALOM_RADIUS_MM   45.00f // Radius busur slalom halus 90° saat Scan/Explore/Return (45mm)
+#define DIAG_CURVE_RADIUS_MM   100.00f // Radius busur kurva 45° masuk/keluar jalur diagonal (100mm)
+
+// Mode Gerak Kontinu (Sinkron 1:1 dengan Web Simulator)
+#define ENABLE_SMOOTH_SCAN      true   // true: Scan/Explore/Return/WallFollower meluncur smooth tepi-ke-tepi tanpa berhenti sel-per-sel
+#define ENABLE_SLALOM_FAST_RUN  true   // true: Mode 4 Fast Run memakai Slalom Mengular (90°/180° & Diagonal 45°)
 
 // ==============================================================================
 // UKURAN GRID LABIRIN & TARGET GOAL (CUSTOMIZABLE UNTUK UJI COBA ARENA KECIL)
@@ -158,7 +164,8 @@
 #define FLASH_MAZE_SECTOR      FLASH_SECTOR_7
 #define FLASH_MAZE_ADDR        0x08060000UL
 #endif
-#define FLASH_MAZE_MAGIC       (0xA55A0000UL | ((uint32_t)(MAZE_WIDTH) << 8) | (uint32_t)(MAZE_HEIGHT))
+// Format v2 (0xA55B): menyimpan dinding (bit 0..3) + flag visited (bit 4) per sel + FNV-1a checksum
+#define FLASH_MAZE_MAGIC       (0xA55B0000UL | ((uint32_t)(MAZE_WIDTH) << 8) | (uint32_t)(MAZE_HEIGHT))
 
 // Wall Detection Thresholds (12-bit ADC: 0 - 4095)
 // Ambang batas kebal cahaya ruangan (Ambient Light Rejection):
